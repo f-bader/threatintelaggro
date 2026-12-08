@@ -11,13 +11,16 @@ public sealed record ThreatGraphQuery(
     int Days,
     bool IncludeCoMentions,
     IReadOnlySet<string> Types,
-    bool TypesSpecified = false);
+    bool TypesSpecified = false,
+    int MinDegree = 1,
+    int MaxCoMentionEntitiesPerArticle = 25);
 
 public sealed record ThreatGraphData(
     IReadOnlyList<ThreatGraphNode> Nodes,
     IReadOnlyList<ThreatGraphEdge> Edges,
     string Scope,
-    int ArticleCount)
+    int ArticleCount,
+    bool CoMentionsCapped = false)
 {
     public static ThreatGraphData Empty(string scope = "") => new([], [], scope, 0);
 }
@@ -34,6 +37,8 @@ public sealed class ThreatGraphNode
     public string? IocStatus { get; init; }
     public string? Url { get; init; }
     public long? ArticleId { get; init; }
+    public string? PublishedUtc { get; init; }
+    public int Degree { get; set; }
 }
 
 public sealed class ThreatGraphEdge
@@ -99,17 +104,19 @@ public static class ThreatGraphBuilder
                 var iocs = ReadIocs(root, id, roleOverrides);
                 if (status is not null && !iocs.Any(ioc => ioc.Status == status)) continue;
 
-                var title = NonEmpty(row.GetValueOrDefault("title"), "Untitled report");
+                var title = CleanDisplayText(row.GetValueOrDefault("title"), "Untitled report");
                 var url = row.GetValueOrDefault("url") ?? "";
-                var feedTitle = NonEmpty(row.GetValueOrDefault("feed_title"), "Unknown source");
+                var feedTitle = CleanDisplayText(row.GetValueOrDefault("feed_title"), "Unknown source");
                 var articleCategory = NonEmpty(row.GetValueOrDefault("category"), ArticleCategories.ExistingResearch);
+                var publishedUtc = NonEmpty(row.GetValueOrDefault("published_utc"), row.GetValueOrDefault("first_seen_utc") ?? "");
                 var articleNodeId = Key("article", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 articleNodeIds.Add(articleNodeId);
                 AddNode(nodes, new ThreatGraphNode
                 {
                     Id = articleNodeId, Type = "article", TypeLabel = "Article", Label = title,
-                    Details = NonEmpty(ReadText(root, "summary", "overview"), row.GetValueOrDefault("summary") ?? ""),
-                    Category = articleCategory, Source = feedTitle, Url = url, ArticleId = id
+                    Details = CleanDisplayText(ReadText(root, "summary", "overview"), CleanDisplayText(row.GetValueOrDefault("summary"), "")),
+                    Category = articleCategory, Source = feedTitle, Url = url, ArticleId = id,
+                    PublishedUtc = publishedUtc.Length > 0 ? publishedUtc : null
                 });
 
                 var sourceId = Key("source", feedTitle);
@@ -117,6 +124,8 @@ public static class ThreatGraphBuilder
                 AddEdge(edges, sourceId, articleNodeId, "publishes", "direct", title, url);
 
                 var entityNodeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var articleVendors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var productsWithoutVendor = new List<(string NodeId, string Name)>();
                 foreach (var definition in ArticleEntityTypes)
                 {
                     if (!TryGetArray(root, definition.Field, out var mappings)) continue;
@@ -128,8 +137,10 @@ public static class ThreatGraphBuilder
                         var names = definition.Key == "industry" && name.Contains(',')
                             ? name.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(value => value.StartsWith("and ", StringComparison.OrdinalIgnoreCase) ? value[4..].Trim() : value).Where(value => value.Length > 0)
                             : [name];
-                        foreach (var entityName in names)
+                        foreach (var rawEntityName in names)
                         {
+                            var entityName = definition.Key == "vendor" ? CanonicalizeVendorName(rawEntityName) : rawEntityName;
+                            if (entityName.Length == 0) continue;
                             var nodeId = Key(definition.Key, entityName);
                             AddNode(nodes, new ThreatGraphNode
                             {
@@ -138,14 +149,40 @@ public static class ThreatGraphBuilder
                             });
                             AddEdge(edges, articleNodeId, nodeId, $"mentions {definition.Label.ToLowerInvariant()}", "direct", title, url);
                             entityNodeIds.Add(nodeId);
+                            if (definition.Key == "vendor") articleVendors.Add(entityName);
 
-                            if (definition.Key == "product" && TryGetString(mapping, "vendor_name", out var vendorName) && vendorName.Length > 0)
+                            if (definition.Key == "product")
                             {
-                                var vendorId = Key("vendor", vendorName);
-                                AddNode(nodes, new ThreatGraphNode { Id = vendorId, Type = "vendor", TypeLabel = "Vendor", Label = vendorName });
-                                AddEdge(edges, nodeId, vendorId, "associated vendor", "direct", title, url);
-                                entityNodeIds.Add(vendorId);
+                                if (TryGetString(mapping, "vendor_name", out var rawVendorName) && rawVendorName.Length > 0)
+                                {
+                                    var vendorName = CanonicalizeVendorName(rawVendorName);
+                                    var vendorId = Key("vendor", vendorName);
+                                    AddNode(nodes, new ThreatGraphNode { Id = vendorId, Type = "vendor", TypeLabel = "Vendor", Label = vendorName });
+                                    AddEdge(edges, nodeId, vendorId, "associated vendor", "direct", title, url);
+                                    entityNodeIds.Add(vendorId);
+                                    articleVendors.Add(vendorName);
+                                }
+                                else
+                                {
+                                    productsWithoutVendor.Add((nodeId, entityName));
+                                }
                             }
+                        }
+                    }
+                }
+
+                if (productsWithoutVendor.Count > 0 && articleVendors.Count > 0)
+                {
+                    var orderedVendors = articleVendors.OrderByDescending(v => v.Length).ToArray();
+                    foreach (var (productNodeId, productName) in productsWithoutVendor)
+                    {
+                        var matchedVendor = orderedVendors.FirstOrDefault(v =>
+                            productName.Equals(v, StringComparison.OrdinalIgnoreCase) ||
+                            productName.StartsWith(v + " ", StringComparison.OrdinalIgnoreCase));
+                        if (matchedVendor is not null)
+                        {
+                            var vendorId = Key("vendor", matchedVendor);
+                            AddEdge(edges, productNodeId, vendorId, "associated vendor", "direct", title, url);
                         }
                     }
                 }
@@ -180,8 +217,9 @@ public static class ThreatGraphBuilder
 
         AddDetectionNodes(database, articleNodeIds, nodes, edges);
 
+        var coMentionsCapped = false;
         if (query.IncludeCoMentions)
-            AddCoMentionEdges(articleIdsWithStatusMatch, perArticleEntityNodes, articleRowsById, edges);
+            coMentionsCapped = AddCoMentionEdges(articleIdsWithStatusMatch, perArticleEntityNodes, articleRowsById, edges, query.MaxCoMentionEntitiesPerArticle);
 
         var matchedSeedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (scope == "search" && !string.IsNullOrWhiteSpace(query.Search))
@@ -213,11 +251,69 @@ public static class ThreatGraphBuilder
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         }
 
+        if (scope != "search" && query.MinDegree > 1)
+        {
+            var initialDegrees = ComputeDegrees(edges.Values);
+            var keptIds = nodes.Values
+                .Where(node => initialDegrees.GetValueOrDefault(node.Id, 0) >= query.MinDegree)
+                .Select(node => node.Id)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            nodes = nodes.Where(pair => keptIds.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+            edges = edges.Where(pair => keptIds.Contains(pair.Value.Source) && keptIds.Contains(pair.Value.Target))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        }
+
+        var finalDegrees = ComputeDegrees(edges.Values);
+        foreach (var node in nodes.Values)
+            node.Degree = finalDegrees.GetValueOrDefault(node.Id, 0);
+
         return new ThreatGraphData(
             nodes.Values.OrderBy(node => TypeOrder(node.Type)).ThenBy(node => node.Label, StringComparer.OrdinalIgnoreCase).ToArray(),
             edges.Values.OrderBy(edge => edge.Source, StringComparer.OrdinalIgnoreCase).ThenBy(edge => edge.Target, StringComparer.OrdinalIgnoreCase).ThenBy(edge => edge.Label, StringComparer.OrdinalIgnoreCase).ToArray(),
             scope,
-            articleNodeIds.Count);
+            articleNodeIds.Count,
+            coMentionsCapped);
+    }
+
+    public static ThreatGraphData BuildNeighborhood(AppDatabase database, ThreatGraphQuery query, string seedNodeId)
+    {
+        if (string.IsNullOrWhiteSpace(seedNodeId)) return ThreatGraphData.Empty("expand");
+        var full = Build(database, query with { Scope = "all", Search = null, MinDegree = 1 });
+        var seed = full.Nodes.FirstOrDefault(node => node.Id.Equals(seedNodeId.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (seed is null) return ThreatGraphData.Empty("expand");
+
+        var neighborIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { seed.Id };
+        var incidentEdges = new List<ThreatGraphEdge>();
+        foreach (var edge in full.Edges)
+        {
+            if (edge.Source.Equals(seed.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                neighborIds.Add(edge.Target);
+                incidentEdges.Add(edge);
+            }
+            else if (edge.Target.Equals(seed.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                neighborIds.Add(edge.Source);
+                incidentEdges.Add(edge);
+            }
+        }
+
+        var nodes = full.Nodes.Where(node => neighborIds.Contains(node.Id)).ToArray();
+        var degrees = ComputeDegrees(incidentEdges);
+        foreach (var node in nodes) node.Degree = degrees.GetValueOrDefault(node.Id, 0);
+        return new ThreatGraphData(nodes, incidentEdges, "expand", full.ArticleCount, full.CoMentionsCapped);
+    }
+
+    private static Dictionary<string, int> ComputeDegrees(IEnumerable<ThreatGraphEdge> edges)
+    {
+        var degrees = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var edge in edges)
+        {
+            degrees[edge.Source] = degrees.GetValueOrDefault(edge.Source, 0) + 1;
+            if (!edge.Source.Equals(edge.Target, StringComparison.OrdinalIgnoreCase))
+                degrees[edge.Target] = degrees.GetValueOrDefault(edge.Target, 0) + 1;
+        }
+        return degrees;
     }
 
     private static void AddDetectionNodes(AppDatabase database, HashSet<string> articleNodeIds, Dictionary<string, ThreatGraphNode> nodes, Dictionary<string, ThreatGraphEdge> edges)
@@ -230,9 +326,9 @@ public static class ThreatGraphBuilder
         foreach (var detection in detections)
         {
             if (!long.TryParse(detection.GetValueOrDefault("id"), out var detectionId) || !long.TryParse(detection.GetValueOrDefault("article_id"), out var articleId) || !articleRows.TryGetValue(articleId, out var articleNodeId)) continue;
-            var articleTitle = detection.GetValueOrDefault("article_title") ?? "Source article";
+            var articleTitle = CleanDisplayText(detection.GetValueOrDefault("article_title"), "Source article");
             var articleUrl = detection.GetValueOrDefault("article_url") ?? "";
-            var title = NonEmpty(detection.GetValueOrDefault("alert_title"), "Detection idea");
+            var title = CleanDisplayText(detection.GetValueOrDefault("alert_title"), "Detection idea");
             var detectionNodeId = Key("detection", detectionId.ToString(System.Globalization.CultureInfo.InvariantCulture));
             AddNode(nodes, new ThreatGraphNode
             {
@@ -259,16 +355,38 @@ public static class ThreatGraphBuilder
         }
     }
 
-    private static void AddCoMentionEdges(HashSet<long> includedArticleIds, Dictionary<long, HashSet<string>> perArticleEntityNodes, Dictionary<long, Dictionary<string, string?>> articleRowsById, Dictionary<string, ThreatGraphEdge> edges)
+    private static bool AddCoMentionEdges(
+        HashSet<long> includedArticleIds,
+        Dictionary<long, HashSet<string>> perArticleEntityNodes,
+        Dictionary<long, Dictionary<string, string?>> articleRowsById,
+        Dictionary<string, ThreatGraphEdge> edges,
+        int maxEntitiesPerArticle)
     {
-        foreach (var (articleId, ids) in perArticleEntityNodes)
+        const int maxTotalCoMentionEdges = 6000;
+        var capped = false;
+        var added = 0;
+        var entityCap = Math.Max(2, maxEntitiesPerArticle);
+        foreach (var (articleId, ids) in perArticleEntityNodes.OrderBy(pair => pair.Key))
         {
             if (!includedArticleIds.Contains(articleId) || ids.Count < 2 || !articleRowsById.TryGetValue(articleId, out var article)) continue;
-            var ordered = ids.Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            var orderedAll = ids
+                .OrderBy(id => id.StartsWith("ioc:", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .ThenBy(id => id, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (orderedAll.Length > entityCap) capped = true;
+            var ordered = orderedAll.Length > entityCap ? orderedAll[..entityCap] : orderedAll;
             for (var left = 0; left < ordered.Length; left++)
-            for (var right = left + 1; right < ordered.Length; right++)
-                AddEdge(edges, ordered[left], ordered[right], "co-mentioned in article", "co-mention", article.GetValueOrDefault("title") ?? "Source article", article.GetValueOrDefault("url") ?? "");
+            {
+                for (var right = left + 1; right < ordered.Length; right++)
+                {
+                    if (added >= maxTotalCoMentionEdges) { capped = true; return capped; }
+                    var before = edges.Count;
+                    AddEdge(edges, ordered[left], ordered[right], "co-mentioned in article", "co-mention", CleanDisplayText(article.GetValueOrDefault("title"), "Source article"), article.GetValueOrDefault("url") ?? "");
+                    if (edges.Count > before) added++;
+                }
+            }
         }
+        return capped;
     }
 
     private static Dictionary<string, string> ReadRoleOverrides(AppDatabase database, IEnumerable<long> articleIds)
@@ -308,7 +426,7 @@ public static class ThreatGraphBuilder
         using (document)
         {
             if (document.RootElement.ValueKind != JsonValueKind.Object || !document.RootElement.TryGetProperty("response_options", out var array) || array.ValueKind != JsonValueKind.Array) return [];
-            return array.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String).Select(item => item.GetString()?.Trim() ?? "").Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            return array.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String).Select(item => CleanDisplayText(item.GetString(), "")).Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         }
     }
 
@@ -331,6 +449,65 @@ public static class ThreatGraphBuilder
     private static int TypeOrder(string type) => Array.IndexOf(new[] { "source", "article", "vendor", "product", "industry", "actor", "malware", "campaign", "vulnerability", "country", "ioc", "technique", "detection", "recommendation" }, type);
     private static long ParseLong(string? value) => long.TryParse(value, out var result) ? result : 0;
     private static string NonEmpty(string? value, string fallback) => string.IsNullOrWhiteSpace(value) ? fallback : value.Trim();
+    internal static string CanonicalizeVendorName(string name)
+    {
+        var cleaned = CleanDisplayText(name, "");
+        if (cleaned.Length == 0) return "";
+        string[] suffixes = ["Corporation", "Incorporated", "Limited", "Corp.", "Corp", "Inc.", "Inc", "Ltd.", "Ltd", "LLC", "GmbH", "PLC", "Co.", "Co"];
+        var current = cleaned;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var changed = false;
+            var candidate = current.TrimEnd(',', ' ');
+            foreach (var suffix in suffixes)
+            {
+                if (candidate.Length > suffix.Length + 1 &&
+                    candidate.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) &&
+                    (candidate[candidate.Length - suffix.Length - 1] is ' ' or ','))
+                {
+                    var next = candidate[..(candidate.Length - suffix.Length)].TrimEnd(',', ' ');
+                    if (next.Length > 0)
+                    {
+                        current = next;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        return current;
+    }
+    private static string CleanDisplayText(string? value, string fallback = "")
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        var decoded = value;
+        for (var pass = 0; pass < 2; pass++)
+        {
+            var next = System.Net.WebUtility.HtmlDecode(decoded);
+            if (next == decoded) break;
+            decoded = next;
+        }
+        var builder = new System.Text.StringBuilder(decoded.Length);
+        var pendingSpace = false;
+        foreach (var ch in decoded)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (builder.Length > 0) pendingSpace = true;
+            }
+            else
+            {
+                if (pendingSpace)
+                {
+                    builder.Append(' ');
+                    pendingSpace = false;
+                }
+                builder.Append(ch);
+            }
+        }
+        return builder.Length == 0 ? fallback : builder.ToString();
+    }
     private static bool TryParse(string? json, out JsonDocument document)
     {
         try { document = JsonDocument.Parse(json ?? ""); return true; }
@@ -346,7 +523,7 @@ public static class ThreatGraphBuilder
         value = element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var raw) && raw.ValueKind == JsonValueKind.String ? raw.GetString()?.Trim() ?? "" : "";
         return value.Length > 0;
     }
-    private static string ReadEntityName(JsonElement item) => NonEmpty(ReadText(item, "name"), NonEmpty(ReadText(item, "value"), ReadText(item, "id")));
+    private static string ReadEntityName(JsonElement item) => CleanDisplayText(NonEmpty(ReadText(item, "name"), NonEmpty(ReadText(item, "value"), ReadText(item, "id"))), "");
     private static string ReadText(JsonElement element, params string[] paths)
     {
         foreach (var path in paths)
