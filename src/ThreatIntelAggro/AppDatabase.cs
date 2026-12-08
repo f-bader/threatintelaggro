@@ -94,6 +94,20 @@ public sealed class AppDatabase : IDisposable
                 CREATE TABLE IF NOT EXISTS article_group_cache (group_key TEXT PRIMARY KEY, group_type TEXT NOT NULL, fallback_label TEXT NOT NULL, reason TEXT NOT NULL, signature TEXT NOT NULL, members_json TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS article_group_identity (group_key TEXT PRIMARY KEY, members_json TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS article_group_cache_history (group_key TEXT PRIMARY KEY,group_type TEXT NOT NULL,fallback_label TEXT NOT NULL,reason TEXT NOT NULL,signature TEXT NOT NULL,members_json TEXT NOT NULL,algorithm_version INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS article_group_ai_reviews (
+                    cache_key TEXT PRIMARY KEY,
+                    left_article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                    right_article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                    anchor_key TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    relationship TEXT NOT NULL,
+                    anchor_label TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    citations_json TEXT NOT NULL,
+                    accepted INTEGER NOT NULL DEFAULT 0,
+                    updated_utc TEXT NOT NULL
+                );
                 CREATE TRIGGER IF NOT EXISTS group_article_insert AFTER INSERT ON articles BEGIN UPDATE article_group_state SET revision=revision+1 WHERE id=1; END;
                 CREATE TRIGGER IF NOT EXISTS group_article_delete AFTER DELETE ON articles BEGIN UPDATE article_group_state SET revision=revision+1 WHERE id=1; END;
                 CREATE TRIGGER IF NOT EXISTS group_article_update AFTER UPDATE OF title,url,summary,published_utc,first_seen_utc,analysis_json,evidence_verified,ai_status ON articles BEGIN UPDATE article_group_state SET revision=revision+1 WHERE id=1; END;

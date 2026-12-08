@@ -56,6 +56,7 @@ builder.Services.AddHttpClient(AiProviderRegistry.OpenAIHttpClientName, client =
 builder.Services.AddSingleton<AiProviderRegistry>();
 builder.Services.AddSingleton<AiStageRunner>();
 builder.Services.AddSingleton<AiArticleGroupNameGenerator>();
+builder.Services.AddSingleton<ArticleGroupingAiReviewer>();
 builder.Services.AddHostedService<ArticleGroupingWorker>();
 builder.Services.AddSingleton<IBriefingWriter, AiBriefingWriter>();
 builder.Services.AddScoped<BriefingService>();

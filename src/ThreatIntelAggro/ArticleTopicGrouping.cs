@@ -5,7 +5,7 @@ namespace ThreatIntelAggro;
 
 public sealed partial class ArticleGroupingService
 {
-    private static List<Candidate> BuildTopicCandidates(Article[] articles)
+    private List<Candidate> BuildTopicCandidates(Article[] articles)
     {
         var evidence = articles.ToDictionary(a => a.Id, a => ExtractEvidence(a.Row));
         var anchors = new Dictionary<string, (string Label, string Reason, HashSet<long> Members)>(StringComparer.Ordinal);
@@ -73,6 +73,7 @@ public sealed partial class ArticleGroupingService
             var label = claims[0].Reference.ReferenceTitle!;
             foreach (var id in participants) Add(key, label, "Original-article campaign claims corroborated by the same specific report.", id);
         }
+        AppendAcceptedAiCandidates(articles, Add);
         return anchors.Where(x => x.Value.Members.Count >= 2).OrderBy(x => x.Key, StringComparer.Ordinal)
             .Select(x => new Candidate(x.Key, "topic", x.Value.Label, x.Value.Reason, x.Value.Members.Order().ToArray())).ToList();
 
@@ -80,6 +81,34 @@ public sealed partial class ArticleGroupingService
         {
             if (!anchors.TryGetValue(key, out var anchor)) anchors[key] = anchor = (label, reason, []);
             anchor.Members.Add(id);
+        }
+    }
+
+    internal static bool IsSpecificReportSignal(GroupingSignal reference) => SpecificReport(reference);
+
+    private void AppendAcceptedAiCandidates(Article[] articles, Action<string, string, string, long> add)
+    {
+        if (!ArticleGroupingAiSettings.Read(database).Enabled) return;
+        if (database.ScalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='article_group_ai_reviews'") == 0)
+            return;
+
+        var activeIds = articles.Select(a => a.Id).ToHashSet();
+        var reviews = database.Query(
+            "SELECT left_article_id,right_article_id,anchor_key,anchor_label FROM article_group_ai_reviews WHERE accepted=1 ORDER BY updated_utc DESC, cache_key ASC");
+        foreach (var review in reviews)
+        {
+            var leftId = ParseId(review.GetValueOrDefault("left_article_id"));
+            var rightId = ParseId(review.GetValueOrDefault("right_article_id"));
+            var anchorKey = review.GetValueOrDefault("anchor_key") ?? "";
+            var label = CleanLabel(review.GetValueOrDefault("anchor_label"));
+            if (!activeIds.Contains(leftId) || !activeIds.Contains(rightId) || leftId == rightId || anchorKey.Length == 0)
+                continue;
+
+            var key = "topic:ai:" + Hash(anchorKey);
+            var safeLabel = label.Length >= 2 ? label : "AI-reviewed incident match";
+            const string reason = "AI-reviewed incident/campaign match with validated source citations.";
+            add(key, safeLabel, reason, leftId);
+            add(key, safeLabel, reason, rightId);
         }
     }
 

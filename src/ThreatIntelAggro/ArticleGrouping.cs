@@ -264,7 +264,7 @@ public sealed partial class ArticleGroupingService(AppDatabase database)
         (string Key, string Label)[] Campaigns, string[] References);
 }
 
-public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingService groups, AiArticleGroupNameGenerator names, ILogger<ArticleGroupingWorker> log) : BackgroundService
+public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingService groups, AiArticleGroupNameGenerator names, ILogger<ArticleGroupingWorker> log, ArticleGroupingAiReviewer? aiReviewer = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -275,6 +275,12 @@ public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingS
             {
                 if (database.ScalarInt("SELECT COUNT(*) FROM article_group_state WHERE revision<>completed_revision OR algorithm_version<>?", ArticleGroupingService.AlgorithmVersion) == 0) continue;
                 var candidates = groups.Reconcile();
+                if (aiReviewer is not null && ArticleGroupingAiSettings.Read(database).Enabled)
+                {
+                    var rows = database.Query($"SELECT {ArticleGroupingService.ArticleColumns} FROM articles");
+                    var accepted = await aiReviewer.ReviewCandidatesAsync(rows, candidates.Where(x => x.Type == "topic").ToArray(), stoppingToken);
+                    if (accepted > 0) candidates = groups.Reconcile();
+                }
                 foreach (var type in new[] { "duplicate", "topic" })
                 {
                     var remaining = candidates.Where(x => x.Type == type && !x.Ignored && x.ManualLabel is null && x.GeneratedLabel is null).ToList();

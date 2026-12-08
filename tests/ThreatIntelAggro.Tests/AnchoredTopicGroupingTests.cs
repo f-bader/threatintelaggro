@@ -207,6 +207,37 @@ public sealed class AnchoredTopicGroupingTests
         Assert.DoesNotContain(groups, g => Ids(g).Contains(4806) && Ids(g).Contains(4808));
     }
 
+    [Fact]
+    public void Java4Shell_and_nginx_distinct_advisories_preserve_exact_anchors_and_multilingual_titles_stay_separate()
+    {
+        using var fixture = new Fixture();
+
+        // Java4Shell coverage consolidates around its CVE without absorbing unrelated roundup subjects.
+        var j1 = fixture.Article("Java4Shell CVE-2026-44110 active exploitation", "https://example.test/java4shell-1");
+        var j2 = fixture.Article("Weekly patch roundup: Java4Shell CVE-2026-44110 and OpenSSH CVE-2026-44111", "https://example.test/roundup-weekly");
+        var other = fixture.Article("OpenSSH CVE-2026-44111 hardening advisory", "https://example.test/openssh-1");
+
+        // NGINX advisories with distinct CVEs keep separate anchors even when sharing a general vendor reference.
+        var n1 = fixture.Article("NGINX HTTP/3 vulnerability CVE-2026-55001", "https://example.test/nginx-1",
+            refs: [new { url = "https://nginx.org/en/security_advisories.html", title = "nginx security advisories", source_id = "src_ref", kind = "related_report", inspection_status = "fetched" }]);
+        var n2 = fixture.Article("NGINX HTTP/3 patch analysis CVE-2026-55001", "https://example.test/nginx-1b",
+            refs: [new { url = "https://nginx.org/en/security_advisories.html", title = "nginx security advisories", source_id = "src_ref", kind = "related_report", inspection_status = "fetched" }]);
+        var n3 = fixture.Article("NGINX stream module CVE-2026-55002", "https://example.test/nginx-2",
+            refs: [new { url = "https://nginx.org/en/security_advisories.html", title = "nginx security advisories", source_id = "src_ref", kind = "related_report", inspection_status = "fetched" }]);
+
+        // Short / multilingual titles without shared identifiers or verified evidence do not false-duplicate or merge.
+        var m1 = fixture.Article("脆弱性情報まとめ", "https://example.test/jp-1");
+        var m2 = fixture.Article("Schwachstellenbericht", "https://example.test/de-1");
+
+        var groups = fixture.Groups();
+        Assert.Equal([j1, j2], Ids(Assert.Single(groups, g => g.Key == "topic:cve:CVE-2026-44110")));
+        Assert.Equal([j2, other], Ids(Assert.Single(groups, g => g.Key == "topic:cve:CVE-2026-44111")));
+        Assert.Equal([n1, n2], Ids(Assert.Single(groups, g => g.Key == "topic:cve:CVE-2026-55001")));
+        Assert.DoesNotContain(groups, g => Ids(g).Contains(n1) && Ids(g).Contains(n3));
+        Assert.DoesNotContain(groups, g => Ids(g).Contains(m1) || Ids(g).Contains(m2));
+        Assert.Empty(fixture.Service.Build(fixture.Rows(), "duplicates", true));
+    }
+
     private static long[] Ids(ArticleGroup group) => group.Members.Select(m => long.Parse(m.Article["id"]!)).Order().ToArray();
     private static object Claim(string name, string basis = "source_reported", bool primary = true) => new {
         name, basis, confidence = "high", evidence = primary ? new[] { new { source_id = "src_article" }, new { source_id = "src_related" } } : [new { source_id = "src_related" }] };
