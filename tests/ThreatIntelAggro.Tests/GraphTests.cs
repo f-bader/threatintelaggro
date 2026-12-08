@@ -199,6 +199,121 @@ public sealed class GraphTests
         Assert.Equal(2, all.Graph.ArticleCount);
     }
 
+    [Fact]
+    public void Min_degree_filters_out_single_link_nodes_and_prunes_dangling_edges()
+    {
+        using var fixture = DatabaseFixture.Create();
+        var db = fixture.Database;
+        InsertArticle(db, "First shared report", DateTimeOffset.UtcNow.AddDays(-1), ArticleCategories.TimeCritical, "Signal Ridge", VerifiedAnalysis("Northstar Systems"));
+        InsertArticle(db, "Second shared report", DateTimeOffset.UtcNow.AddDays(-2), ArticleCategories.TimeCritical, "Signal Ridge", """
+            {
+              "summary":{"overview":"Second report sharing vendor."},
+              "vendors":[{"name":"Northstar Systems"}],
+              "iocs":[{"type":"domain","value":"unique-leaf.example","role":"suspicious"}]
+            }
+            """);
+
+        var filtered = ThreatGraphBuilder.Build(db, new ThreatGraphQuery(
+            "recent", null, ArticleCategories.TimeCritical, null, null, 30, false,
+            GraphModel.AvailableTypes.Select(item => item.Key).ToHashSet(StringComparer.OrdinalIgnoreCase), false, MinDegree: 2));
+
+        Assert.Contains(filtered.Nodes, node => node.Type == "vendor" && node.Label == "Northstar Systems" && node.Degree >= 2);
+        Assert.DoesNotContain(filtered.Nodes, node => node.Label == "unique-leaf.example");
+        var visibleIds = filtered.Nodes.Select(node => node.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.All(filtered.Edges, edge =>
+        {
+            Assert.Contains(edge.Source, visibleIds);
+            Assert.Contains(edge.Target, visibleIds);
+        });
+    }
+
+    [Fact]
+    public void Co_mentions_respect_per_article_entity_cap_and_report_capped_flag()
+    {
+        using var fixture = DatabaseFixture.Create();
+        var db = fixture.Database;
+        var iocs = string.Join(",", Enumerable.Range(1, 12).Select(i => $"{{\"type\":\"domain\",\"value\":\"host-{i}.example\",\"role\":\"suspicious\"}}"));
+        InsertArticle(db, "Dense IOC report", DateTimeOffset.UtcNow.AddDays(-1), ArticleCategories.TimeCritical, "Signal Ridge", $"{{\"iocs\":[{iocs}]}}");
+
+        var capped = ThreatGraphBuilder.Build(db, new ThreatGraphQuery(
+            "recent", null, ArticleCategories.TimeCritical, null, null, 30, true,
+            GraphModel.AvailableTypes.Select(item => item.Key).ToHashSet(StringComparer.OrdinalIgnoreCase), false, MinDegree: 1, MaxCoMentionEntitiesPerArticle: 4));
+
+        Assert.True(capped.CoMentionsCapped);
+        Assert.Equal(6, capped.Edges.Count(edge => edge.Kind == "co-mention"));
+    }
+
+    [Fact]
+    public void Graph_payload_json_escapes_html_script_sequences_and_preserves_data()
+    {
+        using var fixture = DatabaseFixture.Create();
+        var db = fixture.Database;
+        InsertArticle(db, "Alert </script><script>xss()</script>", DateTimeOffset.UtcNow.AddDays(-1), ArticleCategories.TimeCritical, "Signal Ridge", VerifiedAnalysis());
+
+        var page = new GraphModel(db) { ScopeInput = "recent", DaysInput = 30 };
+        page.OnGet();
+
+        Assert.DoesNotContain("</script>", page.GraphPayloadJson, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("\\u003C/script\\u003E", page.GraphPayloadJson, StringComparison.OrdinalIgnoreCase);
+        using var doc = System.Text.Json.JsonDocument.Parse(page.GraphPayloadJson);
+        Assert.True(doc.RootElement.GetProperty("nodes").GetArrayLength() > 0);
+    }
+
+    [Fact]
+    public void Expand_node_handler_returns_one_hop_neighborhood_json()
+    {
+        using var fixture = DatabaseFixture.Create();
+        var db = fixture.Database;
+        InsertArticle(db, "Expandable report", DateTimeOffset.UtcNow.AddDays(-1), ArticleCategories.TimeCritical, "Signal Ridge", VerifiedAnalysis());
+
+        var page = new GraphModel(db) { DaysInput = 90 };
+        var result = Assert.IsType<JsonResult>(page.OnGetExpandNode("vendor:NORTHSTAR SYSTEMS"));
+        var json = System.Text.Json.JsonSerializer.Serialize(result.Value);
+
+        Assert.Contains("Northstar Systems", json);
+        Assert.Contains("Expandable report", json);
+        Assert.DoesNotContain("RookLoader", json);
+    }
+
+    [Fact]
+    public void Show_entire_graph_clears_previous_category_source_and_ioc_status_filters()
+    {
+        using var fixture = DatabaseFixture.Create();
+        var db = fixture.Database;
+        InsertArticle(db, "Time critical report", DateTimeOffset.UtcNow.AddDays(-1), ArticleCategories.TimeCritical, "Signal Ridge", VerifiedAnalysis());
+        InsertArticle(db, "Novel research report", DateTimeOffset.UtcNow.AddDays(-2), ArticleCategories.NovelResearch, "Other Source", VerifiedAnalysis("Beta Systems"));
+
+        var page = new GraphModel(db)
+        {
+            ScopeOverride = "all",
+            CategoryInput = ArticleCategories.TimeCritical,
+            SourceInput = "Signal Ridge",
+            IocStatusInput = "malicious",
+            DaysInput = 30
+        };
+        page.OnGet();
+
+        Assert.Equal("all", page.Scope);
+        Assert.Null(page.Category);
+        Assert.Null(page.Source);
+        Assert.Null(page.IocStatus);
+        Assert.Equal(0, page.Days);
+        Assert.Equal(2, page.Graph.ArticleCount);
+    }
+
+    [Fact]
+    public void Double_encoded_html_entities_in_article_titles_are_decoded_and_whitespace_normalized()
+    {
+        using var fixture = DatabaseFixture.Create();
+        var db = fixture.Database;
+        InsertArticle(db, "&#x26;#xa;YARA-X   1.24.0 &amp;amp;  Rules\n\tUpdate", DateTimeOffset.UtcNow.AddDays(-1), ArticleCategories.TimeCritical, "Signal Ridge", VerifiedAnalysis());
+
+        var graph = ThreatGraphBuilder.Build(db, Query("recent", category: null));
+
+        var article = Assert.Single(graph.Nodes, node => node.Type == "article");
+        Assert.Equal("YARA-X 1.24.0 & Rules Update", article.Label);
+    }
+
     private static ThreatGraphQuery Query(
         string scope,
         string? search = null,

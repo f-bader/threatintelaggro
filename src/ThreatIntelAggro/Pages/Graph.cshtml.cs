@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace ThreatIntelAggro.Pages;
@@ -14,23 +15,33 @@ public sealed class GraphModel(AppDatabase database) : PageModel
         ("technique", "MITRE technique"), ("detection", "Detection"), ("recommendation", "Recommendation")
     ];
 
+    public static readonly string[] LandscapeTypeKeys =
+    [
+        "article", "vendor", "product", "actor", "malware", "campaign", "vulnerability", "technique", "detection"
+    ];
+
+    private static readonly JsonSerializerOptions PayloadJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Encoder = JavaScriptEncoder.Default
+    };
+
     public string Scope { get; private set; } = "";
     public string? Search { get; private set; }
     public string? Category { get; private set; }
     public string? Source { get; private set; }
     public string? IocStatus { get; private set; }
     public int Days { get; private set; } = 90;
+    public int MinDegree { get; private set; } = 1;
     public bool CoMentions { get; private set; }
     public IReadOnlySet<string> SelectedTypes { get; private set; } = AvailableTypes.Select(item => item.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
     public IReadOnlyList<string> Categories { get; private set; } = [];
     public IReadOnlyList<string> Sources { get; private set; } = [];
     public ThreatGraphData Graph { get; private set; } = ThreatGraphData.Empty();
-    public IReadOnlyList<ThreatGraphPosition> Positions { get; private set; } = [];
-    private IReadOnlyDictionary<string, ThreatGraphPosition> PositionMap { get; set; } = new Dictionary<string, ThreatGraphPosition>(StringComparer.OrdinalIgnoreCase);
-    public ThreatGraphPosition? PositionFor(string id) => PositionMap.GetValueOrDefault(id);
+    public string GraphPayloadJson { get; private set; } = "{}";
+    private IReadOnlyDictionary<string, ThreatGraphNode> NodeMap { get; set; } = new Dictionary<string, ThreatGraphNode>(StringComparer.OrdinalIgnoreCase);
+    public ThreatGraphNode? NodeFor(string id) => NodeMap.GetValueOrDefault(id);
     public string FirstSelectedId => Graph.Nodes.FirstOrDefault(node => Scope == "search" && !string.IsNullOrWhiteSpace(Search) && node.Label.Contains(Search, StringComparison.OrdinalIgnoreCase))?.Id ?? Graph.Nodes.FirstOrDefault(node => node.Type == "article")?.Id ?? Graph.Nodes.FirstOrDefault()?.Id ?? "";
-    public int SvgWidth { get; private set; } = 980;
-    public int SvgHeight { get; private set; } = 520;
 
     [BindProperty(SupportsGet = true)] public string? ScopeInput { get; set; }
     [BindProperty(SupportsGet = true)] public string? ScopeOverride { get; set; }
@@ -39,6 +50,7 @@ public sealed class GraphModel(AppDatabase database) : PageModel
     [BindProperty(SupportsGet = true)] public string? SourceInput { get; set; }
     [BindProperty(SupportsGet = true)] public string? IocStatusInput { get; set; }
     [BindProperty(SupportsGet = true)] public int? DaysInput { get; set; }
+    [BindProperty(SupportsGet = true)] public int? MinDegreeInput { get; set; }
     [BindProperty(SupportsGet = true)] public bool CoMentionsInput { get; set; }
     [BindProperty(SupportsGet = true)] public string[]? TypesInput { get; set; }
     [BindProperty(SupportsGet = true)] public bool TypesSpecified { get; set; }
@@ -51,73 +63,131 @@ public sealed class GraphModel(AppDatabase database) : PageModel
         var payload = new
         {
             scope = Scope,
-            filters = new { query = Search, category = Category, source = Source, iocStatus = IocStatus, days = Days, coMentions = CoMentions },
+            filters = new { query = Search, category = Category, source = Source, iocStatus = IocStatus, days = Days, minDegree = MinDegree, coMentions = CoMentions },
             nodes = Graph.Nodes,
             relationships = Graph.Edges
         };
         return File(JsonSerializer.SerializeToUtf8Bytes(payload, new JsonSerializerOptions { WriteIndented = true }), "application/json; charset=utf-8", "threat-intel-graph.json");
     }
 
-    private void Load()
+    public IActionResult OnGetExpandNode(string? nodeId)
+    {
+        LoadFilterState();
+        if (string.IsNullOrWhiteSpace(nodeId))
+            return new JsonResult(BuildPayload(ThreatGraphData.Empty("expand"), ""), PayloadJsonOptions);
+        var neighborhood = ThreatGraphBuilder.BuildNeighborhood(
+            database,
+            new ThreatGraphQuery("all", null, Category, Source, IocStatus, Days, CoMentions, SelectedTypes, TypesSpecified, 1),
+            nodeId);
+        return new JsonResult(BuildPayload(neighborhood, nodeId.Trim()), PayloadJsonOptions);
+    }
+
+    private void LoadFilterState()
     {
         Search = string.IsNullOrWhiteSpace(SearchInput) ? null : SearchInput.Trim();
         Category = string.IsNullOrWhiteSpace(CategoryInput) ? null : CategoryInput.Trim();
         Source = string.IsNullOrWhiteSpace(SourceInput) ? null : SourceInput.Trim();
         IocStatus = string.IsNullOrWhiteSpace(IocStatusInput) || IocStatusInput == "all" ? null : IocStatusInput.Trim();
         Days = ScopeOverride == "all" ? 0 : ScopeOverride == "recent" ? 30 : DaysInput is 7 or 30 or 90 or 365 or 0 ? DaysInput.Value : 90;
+        MinDegree = MinDegreeInput is 1 or 2 or 3 ? MinDegreeInput.Value : 1;
         CoMentions = CoMentionsInput;
         Scope = NormalizeScope(ScopeOverride) ?? NormalizeScope(ScopeInput) ?? (Search is not null ? "search" : "");
         if (ScopeOverride == "recent") Category = ArticleCategories.TimeCritical;
+        else if (ScopeOverride == "all") { Category = null; Source = null; IocStatus = null; }
         else if (Scope == "recent" && Category is null && ScopeInput == "recent" && CategoryInput is null) Category = ArticleCategories.TimeCritical;
 
         var validTypeKeys = AvailableTypes.Select(item => item.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         SelectedTypes = TypesSpecified
             ? (TypesInput ?? []).Where(validTypeKeys.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase)
             : validTypeKeys;
+    }
+
+    private void Load()
+    {
+        LoadFilterState();
 
         Categories = database.Query("SELECT DISTINCT category FROM articles WHERE ai_status='analyzed' AND evidence_verified=1 AND analysis_json IS NOT NULL AND TRIM(category)<>'' ORDER BY category COLLATE NOCASE")
             .Select(row => row.GetValueOrDefault("category") ?? "").Where(value => value.Length > 0).ToArray();
         Sources = database.Query("SELECT DISTINCT feed_title FROM articles WHERE ai_status='analyzed' AND evidence_verified=1 AND analysis_json IS NOT NULL AND TRIM(feed_title)<>'' ORDER BY feed_title COLLATE NOCASE")
             .Select(row => row.GetValueOrDefault("feed_title") ?? "").Where(value => value.Length > 0).ToArray();
 
-        Graph = ThreatGraphBuilder.Build(database, new ThreatGraphQuery(Scope, Search, Category, Source, IocStatus, Days, CoMentions, SelectedTypes, TypesSpecified));
-        if (Graph.Nodes.Count == 0) return;
-        LayoutGraph();
+        Graph = ThreatGraphBuilder.Build(database, new ThreatGraphQuery(Scope, Search, Category, Source, IocStatus, Days, CoMentions, SelectedTypes, TypesSpecified, MinDegree));
+        NodeMap = Graph.Nodes.ToDictionary(node => node.Id, StringComparer.OrdinalIgnoreCase);
+        GraphPayloadJson = Graph.Nodes.Count == 0
+            ? "{}"
+            : JsonSerializer.Serialize(BuildPayload(Graph, FirstSelectedId), PayloadJsonOptions);
     }
 
-    private void LayoutGraph()
+    private object BuildPayload(ThreatGraphData data, string firstSelectedId)
     {
-        var laneOrder = AvailableTypes.Select((item, index) => (item.Key, Index: index)).ToDictionary(pair => pair.Key, pair => pair.Index, StringComparer.OrdinalIgnoreCase);
-        var groups = Graph.Nodes.GroupBy(node => node.Type).OrderBy(group => laneOrder.GetValueOrDefault(group.Key, 99)).ToArray();
-        const int groupsPerRow = 4;
-        const int groupColumnPitch = 245;
-        const int nodeRowPitch = 92;
-        const int typeRowGap = 24;
-        var groupRows = groups.Chunk(groupsPerRow).ToArray();
-        var groupRowHeights = groupRows.Select(row => row.Max(group => group.Count()) * nodeRowPitch + typeRowGap).ToArray();
-        SvgWidth = Math.Max(980, Math.Min(groupsPerRow, groups.Length) * groupColumnPitch + 120);
-        SvgHeight = Math.Max(520, 35 + groupRowHeights.Sum());
-        var positions = new List<ThreatGraphPosition>(Graph.Nodes.Count);
-        var selectedId = FirstSelectedId;
-        var groupIndex = 0;
-        foreach (var group in groups)
+        return new
         {
-            var groupRow = groupIndex / groupsPerRow;
-            var groupColumn = groupIndex % groupsPerRow;
-            var rowTop = 35 + groupRowHeights.Take(groupRow).Sum();
-            var index = 0;
-            foreach (var node in group)
+            scope = data.Scope,
+            search = Search,
+            firstSelectedId,
+            coMentions = CoMentions,
+            coMentionsCapped = data.CoMentionsCapped,
+            articleCount = data.ArticleCount,
+            types = AvailableTypes.Select(item => new { key = item.Key, label = item.Label }).ToArray(),
+            nodes = data.Nodes.Select(node => new
             {
-                var x = 135 + groupColumn * groupColumnPitch;
-                var y = rowTop + 35 + index * nodeRowPitch;
-                positions.Add(new ThreatGraphPosition(node, x, y, ShortLabel(node.Label, 25), node.Id == selectedId));
-                index++;
-            }
-            groupIndex++;
-        }
-        Positions = positions;
-        PositionMap = positions.ToDictionary(position => position.Node.Id, StringComparer.OrdinalIgnoreCase);
+                id = node.Id,
+                type = node.Type,
+                typeLabel = node.TypeLabel,
+                label = node.Label,
+                shortLabel = ShortLabel(node.Label, 28),
+                details = node.Details,
+                category = node.Category,
+                source = node.Source,
+                iocStatus = node.IocStatus,
+                degree = node.Degree,
+                inboxHref = InboxHrefFor(node),
+                detectionsHref = DetectionsHrefFor(node),
+                iocsHref = IocsHrefFor(node),
+                focusHref = FocusHrefFor(node),
+                externalHref = ExternalHrefFor(node)
+            }).ToArray(),
+            edges = data.Edges.Select(edge => new
+            {
+                id = edge.Id,
+                source = edge.Source,
+                target = edge.Target,
+                label = edge.Label,
+                kind = edge.Kind,
+                evidenceTitle = edge.EvidenceTitle,
+                evidenceCount = edge.EvidenceCount
+            }).ToArray()
+        };
     }
+
+    public string? InboxHrefFor(ThreatGraphNode node) => node.Type switch
+    {
+        "vendor" => Url?.Page("/Inbox", new { state = "all", vendor = node.Label, groupView = "articles" }),
+        "industry" => Url?.Page("/Inbox", new { state = "all", industry = node.Label, groupView = "articles" }),
+        "product" => Url?.Page("/Inbox", new { state = "all", product = node.Label, groupView = "articles" }),
+        "actor" => Url?.Page("/Inbox", new { state = "all", threatActor = node.Label, groupView = "articles" }),
+        "technique" => Url?.Page("/Inbox", new { state = "all", mitre = node.Label, groupView = "articles" }),
+        "article" => (Url?.Page("/Inbox", new { state = "all", search = node.Label, groupView = "articles" }) is string baseHref && node.ArticleId is long aid) ? $"{baseHref}#article-{aid}" : Url?.Page("/Inbox", new { state = "all", search = node.Label, groupView = "articles" }),
+        "detection" or "ioc" => null,
+        _ => Url?.Page("/Inbox", new { state = "all", search = node.Label, groupView = "articles" })
+    };
+
+    public string? DetectionsHrefFor(ThreatGraphNode node) =>
+        node.Type is "article" or "detection" && node.ArticleId is long detAid ? Url?.Page("/Detections", new { articleId = detAid }) : null;
+
+    public string? IocsHrefFor(ThreatGraphNode node) => node.Type switch
+    {
+        "ioc" => Url?.Page("/Iocs", new { days = 365, search = node.Label }),
+        "vendor" => Url?.Page("/Iocs", new { days = 365, vendor = node.Label }),
+        "industry" => Url?.Page("/Iocs", new { days = 365, industry = node.Label }),
+        _ => null
+    };
+
+    public string? FocusHrefFor(ThreatGraphNode node) =>
+        Url?.Page("/Graph", new { ScopeOverride = "search", SearchInput = node.Label, DaysInput = Days, CoMentionsInput = CoMentions });
+
+    public static string? ExternalHrefFor(ThreatGraphNode node) =>
+        node.Type == "article" && Uri.TryCreate(node.Url, UriKind.Absolute, out var extUri) && extUri.Scheme is "http" or "https" ? extUri.AbsoluteUri : null;
 
     private static string? NormalizeScope(string? scope) => scope?.Trim().ToLowerInvariant() switch
     {
@@ -127,5 +197,3 @@ public sealed class GraphModel(AppDatabase database) : PageModel
 
     private static string ShortLabel(string text, int max) => text.Length <= max ? text : text[..(max - 1)] + "…";
 }
-
-public sealed record ThreatGraphPosition(ThreatGraphNode Node, int X, int Y, string ShortLabel, bool Selected);
