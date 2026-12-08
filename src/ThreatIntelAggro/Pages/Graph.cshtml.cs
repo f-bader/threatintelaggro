@@ -141,6 +141,7 @@ public sealed class GraphModel(AppDatabase database) : PageModel
                 source = node.Source,
                 iocStatus = node.IocStatus,
                 degree = node.Degree,
+                publishedUtc = node.PublishedUtc,
                 inboxHref = InboxHrefFor(node),
                 detectionsHref = DetectionsHrefFor(node),
                 iocsHref = IocsHrefFor(node),

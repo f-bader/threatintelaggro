@@ -76,6 +76,16 @@
     const findInput = form.querySelector('[data-graph-find]');
     const findCountEl = form.querySelector('[data-graph-find-count]');
     const layoutButtons = [...form.querySelectorAll('[data-graph-layout]')];
+    const typeChips = [...form.querySelectorAll('[data-graph-type-chip]')];
+    const tableToggle = form.querySelector('[data-graph-table-toggle]');
+    const tableView = form.querySelector('[data-graph-table]');
+    const tableFilterInput = form.querySelector('[data-graph-table-filter]');
+    const tableBody = form.querySelector('[data-graph-table-body]');
+    const tableSummary = form.querySelector('[data-graph-table-summary]');
+    const timelineBar = form.querySelector('[data-graph-timeline-bar]');
+    const timelinePlayBtn = form.querySelector('[data-graph-timeline-play]');
+    const timelineSlider = form.querySelector('[data-graph-timeline]');
+    const timelineLabel = form.querySelector('[data-graph-timeline-label]');
 
     const inspectorLabel = document.querySelector('[data-inspector-label]');
     const inspectorType = document.querySelector('[data-inspector-type]');
@@ -135,9 +145,18 @@
     let spotlightId = null;
     let hoveredId = null;
     let minimapCollapsed = false;
+    const mutedTypes = new Set();
+    const timelineHiddenIds = new Set();
+    let timelineDates = [];
+    let timelineTimer = 0;
+    let pathPickSourceId = null;
+    const pathNodeIds = new Set();
+    const pathEdgeIds = new Set();
+    let pathChain = [];
     const findMatchSet = new Set();
     let findMatches = [];
     let findCursor = 0;
+    let neighborCursor = 0;
     let rafId = 0;
     let animId = 0;
     let drawPending = false;
@@ -326,13 +345,24 @@
       updateCountsDisplay();
     }
 
+    function isNodeVisible(node) {
+      if (!node) return false;
+      if (pathNodeIds.has(node.id)) return true;
+      return !mutedTypes.has(node.type) && !timelineHiddenIds.has(node.id);
+    }
+
     function updateCountsDisplay() {
+      const visibleCount = viewNodes.filter(isNodeVisible).length;
       const nCount = viewNodes.length;
-      const eCount = viewEdges.length;
+      const eCount = viewEdges.filter(e => {
+        const s = viewNodeById.get(e.source);
+        const t = viewNodeById.get(e.target);
+        return isNodeVisible(s) && isNodeVisible(t);
+      }).length;
       const rawN = rawNodeMap.size;
-      const suffix = nCount < rawN ? ` (${rawN} TOTAL)` : '';
-      if (countChip) countChip.textContent = `${nCount} NODES · ${eCount} LINKS${suffix}`;
-      if (legendSummary) legendSummary.textContent = `${nCount} NODES / ${eCount} LINKS`;
+      const suffix = visibleCount < rawN ? ` (${rawN} TOTAL)` : '';
+      if (countChip) countChip.textContent = `${visibleCount} NODES · ${eCount} LINKS${suffix}`;
+      if (legendSummary) legendSummary.textContent = `${visibleCount} NODES / ${eCount} LINKS`;
     }
 
     function rebuildSpatialGrid() {
@@ -366,6 +396,7 @@
           if (!bucket) continue;
           for (let i = 0; i < bucket.length; i++) {
             const node = bucket[i];
+            if (!isNodeVisible(node)) continue;
             const dist = Math.hypot(worldX - node.x, worldY - node.y);
             if (dist <= node.r + pad && dist < bestDist) {
               best = node;
@@ -491,11 +522,55 @@
       else requestDraw();
     }
 
+    function layoutCacheKey() {
+      return `aggro-graph-pos:${window.location.pathname}${window.location.search}|${layoutMode}|${groupLeaves ? 1 : 0}|${viewNodes.length}`;
+    }
+
+    function tryRestoreCachedLayout(fitAfter) {
+      try {
+        const raw = sessionStorage.getItem(layoutCacheKey());
+        if (!raw) return false;
+        const cached = JSON.parse(raw);
+        if (!cached || !cached.coords) return false;
+        let matched = 0;
+        for (const n of viewNodes) {
+          const pt = cached.coords[n.id];
+          if (Array.isArray(pt) && pt.length === 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) {
+            n.x = pt[0];
+            n.y = pt[1];
+            savedCoords.set(n.id, { x: pt[0], y: pt[1] });
+            matched++;
+          }
+        }
+        if (matched < viewNodes.length * 0.95) return false;
+        laneGroups = Array.isArray(cached.laneGroups) ? cached.laneGroups : [];
+        rebuildSpatialGrid();
+        if (fitAfter) fitGraph(false);
+        else requestDraw();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function saveCachedLayout(groups) {
+      try {
+        const coords = {};
+        for (const n of viewNodes) coords[n.id] = [Math.round(n.x * 10) / 10, Math.round(n.y * 10) / 10];
+        sessionStorage.setItem(layoutCacheKey(), JSON.stringify({ coords, laneGroups: groups || [] }));
+      } catch { }
+    }
+
     function runLayout(fitAfter = true) {
       currentJobId++;
       const jobId = currentJobId;
       laneGroups = [];
       if (viewNodes.length === 0) return;
+
+      if (tryRestoreCachedLayout(fitAfter)) {
+        setStatus('');
+        return;
+      }
 
       const indexById = new Map(viewNodes.map((n, i) => [n.id, i]));
       const workerNodes = viewNodes.map(n => ({ type: n.type, typeLabel: n.typeLabel, label: n.label, r: n.r }));
@@ -539,6 +614,7 @@
           applyLayoutPositions(msg.positions, [], fitAfter);
         } else if (msg.type === 'done') {
           applyLayoutPositions(msg.positions, msg.groups, fitAfter);
+          saveCachedLayout(msg.groups);
           setStatus('');
           worker.terminate();
           if (activeWorker === worker) activeWorker = null;
@@ -610,12 +686,46 @@
           expandBtn.textContent = 'EXPAND 1-HOP';
           expandBtn.addEventListener('click', () => expandNodeInPlace(node.id));
           inspectorActions.append(expandBtn);
+
+          const pathBtn = document.createElement('button');
+          pathBtn.type = 'button';
+          pathBtn.className = 'small-action';
+          pathBtn.dataset.inspectorPathStart = node.id;
+          pathBtn.textContent = pathPickSourceId === node.id ? 'PICK TARGET…' : 'FIND PATH TO…';
+          pathBtn.addEventListener('click', () => startPathPick(node.id));
+          inspectorActions.append(pathBtn);
+
+          if (pathNodeIds.size > 0) {
+            const clearPathBtn = document.createElement('button');
+            clearPathBtn.type = 'button';
+            clearPathBtn.className = 'small-action';
+            clearPathBtn.textContent = 'CLEAR PATH';
+            clearPathBtn.addEventListener('click', clearPathHighlight);
+            inspectorActions.append(clearPathBtn);
+          }
         }
       }
 
       if (evidenceList) {
         evidenceList.replaceChildren();
-        if (node.isCluster) {
+        if (pathChain.length > 0 && !node.isCluster) {
+          if (inspectorLinksHeading) inspectorLinksHeading.textContent = `SHORTEST PATH (${Math.max(0, pathChain.length - 1)} HOPS)`;
+          pathChain.forEach((step, idx) => {
+            const row = document.createElement('div'); row.className = 'graph-evidence-item';
+            const mark = document.createElement('span'); mark.className = 'graph-evidence-mark';
+            const content = document.createElement('div');
+            const jump = document.createElement('button'); jump.type = 'button'; jump.className = 'graph-evidence-link';
+            jump.dataset.jumpNode = step.node.id;
+            const strong = document.createElement('strong');
+            strong.textContent = idx === 0 ? `START: ${step.node.label}` : `${step.edgeLabel} → ${step.node.label}`;
+            jump.append(strong);
+            const small = document.createElement('small');
+            small.textContent = `${step.node.typeLabel} · step ${idx + 1} of ${pathChain.length}`;
+            content.append(jump, small);
+            row.append(mark, content);
+            evidenceList.append(row);
+          });
+        } else if (node.isCluster) {
           if (inspectorLinksHeading) inspectorLinksHeading.textContent = `GROUPED ENTITIES (${node.members.length})`;
           node.members.slice(0, 24).forEach(member => {
             const row = document.createElement('div'); row.className = 'graph-evidence-item';
@@ -775,6 +885,7 @@
 
       const activeFocusId = hoveredId || spotlightId;
       const focusNeighbors = activeFocusId ? (neighborIds.get(activeFocusId) || new Set()) : null;
+      const hasPath = pathNodeIds.size > 0;
 
       // View frustum bounds in world space for culling
       const marginW = 140 / Math.max(0.05, camera.scale);
@@ -817,11 +928,13 @@
       function drawEdgeList(wantHighlighted) {
         for (let i = 0; i < viewEdges.length; i++) {
           const e = viewEdges[i];
-          const isHigh = activeFocusId ? (e.source === activeFocusId || e.target === activeFocusId) : false;
+          const isPath = hasPath && pathEdgeIds.has(e.id);
+          const isHigh = isPath || (!hasPath && activeFocusId ? (e.source === activeFocusId || e.target === activeFocusId) : false);
           if (isHigh !== wantHighlighted) continue;
           const src = viewNodeById.get(e.source);
           const tgt = viewNodeById.get(e.target);
           if (!src || !tgt) continue;
+          if (!isNodeVisible(src) || !isNodeVisible(tgt)) continue;
           if ((src.x < vMinX && tgt.x < vMinX) || (src.x > vMaxX && tgt.x > vMaxX) ||
               (src.y < vMinY && tgt.y < vMinY) || (src.y > vMaxY && tgt.y > vMaxY)) continue;
 
@@ -843,15 +956,15 @@
           const endX = sx2 - ux * rT;
           const endY = sy2 - uy * rT;
 
-          let alpha = activeFocusId ? (isHigh ? 0.94 : 0.1) : (denseMode ? 0.2 : 0.62);
+          let alpha = (hasPath || activeFocusId) ? (isHigh ? 0.96 : 0.1) : (denseMode ? 0.2 : 0.62);
           if (e.kind === 'co-mention' && !isHigh) alpha *= 0.65;
 
           targetCtx.save();
           targetCtx.globalAlpha = alpha;
           if (e.kind === 'co-mention') targetCtx.setLineDash([4, 4]);
-          targetCtx.strokeStyle = isHigh ? '#78dcf0' : e.kind === 'cluster' ? '#628a99' : e.kind === 'co-mention' ? '#7a8793' : '#46616e';
+          targetCtx.strokeStyle = isPath ? '#f0c45c' : isHigh ? '#78dcf0' : e.kind === 'cluster' ? '#628a99' : e.kind === 'co-mention' ? '#7a8793' : '#46616e';
           targetCtx.fillStyle = targetCtx.strokeStyle;
-          targetCtx.lineWidth = isHigh ? Math.max(1.4, Math.min(2.4, 1.8 * camera.scale)) : e.kind === 'cluster' ? 1.5 : denseMode ? 0.75 : 1.1;
+          targetCtx.lineWidth = isPath ? 2.6 : isHigh ? Math.max(1.4, Math.min(2.4, 1.8 * camera.scale)) : e.kind === 'cluster' ? 1.5 : denseMode ? 0.75 : 1.1;
 
           const curveOffset = (edgeCurveMap.get(e.id) || 0) * camera.scale;
           targetCtx.beginPath();
@@ -884,12 +997,13 @@
       }
 
       drawEdgeList(false);
-      if (activeFocusId) drawEdgeList(true);
+      if (activeFocusId || hasPath) drawEdgeList(true);
 
       // Draw nodes in viewport
       const visibleNodes = [];
       for (let i = 0; i < viewNodes.length; i++) {
         const node = viewNodes[i];
+        if (!isNodeVisible(node)) continue;
         if (node.x + node.r < vMinX || node.x - node.r > vMaxX || node.y + node.r < vMinY || node.y - node.r > vMaxY) continue;
         visibleNodes.push(node);
       }
@@ -901,9 +1015,10 @@
           const isSelected = node.id === selectedId;
           const isHovered = node.id === hoveredId;
           const isMatch = findMatchSet.has(node.id);
-          const isNeighbor = focusNeighbors ? focusNeighbors.has(node.id) : false;
-          const isLit = !activeFocusId || node.id === activeFocusId || isNeighbor || isSelected || isMatch;
-          const isPriorityPass = isSelected || isHovered || isMatch || node.id === activeFocusId || isNeighbor;
+          const isPathNode = hasPath && pathNodeIds.has(node.id);
+          const isNeighbor = !hasPath && focusNeighbors ? focusNeighbors.has(node.id) : false;
+          const isLit = hasPath ? (isPathNode || isSelected || isMatch) : (!activeFocusId || node.id === activeFocusId || isNeighbor || isSelected || isMatch);
+          const isPriorityPass = isSelected || isHovered || isMatch || isPathNode || (!hasPath && (node.id === activeFocusId || isNeighbor));
           if (isPriorityPass !== wantFocus) continue;
 
           const sx = (node.x - camera.x) * camera.scale + width * 0.5;
@@ -941,11 +1056,11 @@
             targetCtx.strokeStyle = isSelected ? '#dff7fa' : isHovered ? '#ffffff' : colors.stroke;
             targetCtx.stroke();
           }
-          if (isMatch) {
+          if (isMatch || isPathNode) {
             targetCtx.beginPath();
             targetCtx.arc(sx, sy, sr + 4, 0, Math.PI * 2);
             targetCtx.strokeStyle = '#f0c45c';
-            targetCtx.lineWidth = 2;
+            targetCtx.lineWidth = isPathNode ? 2.4 : 2;
             targetCtx.stroke();
           }
           targetCtx.restore();
@@ -962,20 +1077,22 @@
         const isHov = node.id === hoveredId;
         const isSel = node.id === selectedId;
         const isMatch = findMatchSet.has(node.id);
-        const isNbr = focusNeighbors ? focusNeighbors.has(node.id) : false;
+        const isPathNode = hasPath && pathNodeIds.has(node.id);
+        const isNbr = !hasPath && focusNeighbors ? focusNeighbors.has(node.id) : false;
         const sr = node.r * camera.scale;
 
         let priority = 0;
         if (isHov) priority = 100000;
         else if (isSel) priority = 90000;
+        else if (isPathNode) priority = 80000;
         else if (isMatch) priority = 70000 + (node.degree || 0);
         else if (isNbr) priority = 50000 + (node.degree || 0);
         else if (node.isCluster && camera.scale >= 0.25) priority = 20000 + (node.count || 0);
         else if (camera.scale >= 0.62 || sr >= 7 || (node.degree || 0) >= 5) priority = node.degree || 1;
         else continue;
 
-        if (activeFocusId && !isHov && !isSel && !isMatch && !isNbr && camera.scale < 0.7) continue;
-        labelCandidates.push({ node, priority, isHigh: isHov || isSel || isMatch || isNbr });
+        if ((hasPath || activeFocusId) && !isHov && !isSel && !isPathNode && !isMatch && !isNbr && camera.scale < 0.7) continue;
+        labelCandidates.push({ node, priority, isHigh: isHov || isSel || isPathNode || isMatch || isNbr });
       }
 
       labelCandidates.sort((a, b) => b.priority - a.priority);
@@ -1216,10 +1333,25 @@
 
       if (!wasMoved) {
         if (hit) {
+          if (pathPickSourceId) {
+            if (hit.id !== pathPickSourceId) {
+              computeShortestPath(pathPickSourceId, hit.id);
+            } else {
+              pathPickSourceId = null;
+              setStatus('');
+              updateInspector(hit);
+            }
+            return;
+          }
           selectNode(hit, { focusCamera: false, activateSpotlight: true });
-        } else if (spotlightId) {
+        } else if (pathPickSourceId) {
+          pathPickSourceId = null;
+          setStatus('');
+          const cur = viewNodeById.get(selectedId);
+          if (cur) updateInspector(cur);
+        } else if (spotlightId || pathNodeIds.size > 0) {
           spotlightId = null;
-          requestDraw();
+          clearPathHighlight();
         }
       }
     }
@@ -1258,6 +1390,25 @@
       requestDraw();
     }, { passive: false, signal });
 
+    function stepKeyboardSelection(delta) {
+      if (findMatches.length > 0) {
+        findCursor = (findCursor + delta + findMatches.length) % findMatches.length;
+        const target = findMatches[findCursor];
+        if (findCountEl) {
+          findCountEl.textContent = `${findCursor + 1}/${findMatches.length}`;
+          findCountEl.hidden = false;
+        }
+        selectNode(target, { focusCamera: true, activateSpotlight: true });
+        return;
+      }
+      const neighbors = [...(neighborIds.get(selectedId) || [])]
+        .map(id => viewNodeById.get(id))
+        .filter(isNodeVisible);
+      if (neighbors.length === 0) return;
+      neighborCursor = (neighborCursor + delta + neighbors.length) % neighbors.length;
+      selectNode(neighbors[neighborCursor], { focusCamera: true, activateSpotlight: true });
+    }
+
     canvas.addEventListener('keydown', event => {
       if (event.key === '+' || event.key === '=') {
         event.preventDefault();
@@ -1270,6 +1421,18 @@
       } else if (event.key === '0') {
         event.preventDefault();
         fitGraph(true);
+      } else if (event.key === 'ArrowRight' || event.key === ']') {
+        event.preventDefault();
+        stepKeyboardSelection(1);
+      } else if (event.key === 'ArrowLeft' || event.key === '[') {
+        event.preventDefault();
+        stepKeyboardSelection(-1);
+      } else if (event.key === 'Escape') {
+        pathPickSourceId = null;
+        clearPathHighlight();
+        spotlightId = null;
+        setStatus('');
+        requestDraw();
       }
     }, { signal });
 
@@ -1384,10 +1547,272 @@
       if (target) selectNode(target, { focusCamera: true, activateSpotlight: true });
     }, { signal });
 
-    // Initial inspector expand button binding
+    // Shortest-path discovery ("Connect Two Entities")
+    function startPathPick(sourceId) {
+      pathPickSourceId = sourceId;
+      setStatus('PATH MODE: CLICK TARGET NODE (ESC TO CANCEL)');
+      const src = viewNodeById.get(sourceId);
+      if (src) updateInspector(src);
+    }
+
+    function clearPathHighlight() {
+      pathPickSourceId = null;
+      pathNodeIds.clear();
+      pathEdgeIds.clear();
+      pathChain = [];
+      const cur = viewNodeById.get(selectedId);
+      if (cur) updateInspector(cur);
+      requestDraw();
+    }
+
+    function computeShortestPath(startId, endId) {
+      pathPickSourceId = null;
+      pathNodeIds.clear();
+      pathEdgeIds.clear();
+      pathChain = [];
+      const queue = [startId];
+      const visited = new Set([startId]);
+      const prev = new Map();
+      let found = false;
+      for (let head = 0; head < queue.length && !found; head++) {
+        const u = queue[head];
+        const inc = adjEdges.get(u) || [];
+        for (const e of inc) {
+          const v = e.source === u ? e.target : e.source;
+          if (visited.has(v)) continue;
+          const vNode = viewNodeById.get(v);
+          if (!vNode || (!isNodeVisible(vNode) && v !== endId)) continue;
+          visited.add(v);
+          prev.set(v, { parent: u, edge: e });
+          if (v === endId) { found = true; break; }
+          queue.push(v);
+        }
+      }
+
+      if (!found) {
+        setStatus('NO PATH BETWEEN SELECTED ENTITIES');
+        setTimeout(() => { if (!disposed) setStatus(''); }, 2200);
+        const cur = viewNodeById.get(startId);
+        if (cur) updateInspector(cur);
+        return;
+      }
+
+      const steps = [];
+      let cur = endId;
+      while (cur && cur !== startId) {
+        const info = prev.get(cur);
+        if (!info) break;
+        const node = viewNodeById.get(cur);
+        if (node) steps.push({ node, edgeLabel: info.edge.label });
+        pathNodeIds.add(cur);
+        pathEdgeIds.add(info.edge.id);
+        cur = info.parent;
+      }
+      const startNode = viewNodeById.get(startId);
+      if (startNode) steps.push({ node: startNode, edgeLabel: '' });
+      pathNodeIds.add(startId);
+      steps.reverse();
+      pathChain = steps;
+
+      // Frame the discovered path
+      let pMinX = Infinity, pMaxX = -Infinity, pMinY = Infinity, pMaxY = -Infinity;
+      for (const s of steps) {
+        const pad = s.node.r + 48;
+        if (s.node.x - pad < pMinX) pMinX = s.node.x - pad;
+        if (s.node.x + pad > pMaxX) pMaxX = s.node.x + pad;
+        if (s.node.y - pad < pMinY) pMinY = s.node.y - pad;
+        if (s.node.y + pad > pMaxY) pMaxY = s.node.y + pad;
+      }
+      const targetScale = Math.min(1.4, Math.max(0.25, Math.min((cssW - 90) / Math.max(120, pMaxX - pMinX), (cssH - 120) / Math.max(120, pMaxY - pMinY))));
+      animateCamera((pMinX + pMaxX) * 0.5, (pMinY + pMaxY) * 0.5, targetScale);
+      setStatus(`PATH FOUND: ${Math.max(0, steps.length - 1)} HOPS`);
+      setTimeout(() => { if (!disposed) setStatus(''); }, 2200);
+      selectedId = startId;
+      updateInspector(startNode);
+    }
+
+    // Interactive legend type chips
+    typeChips.forEach(chip => {
+      chip.addEventListener('click', event => {
+        const typeKey = chip.dataset.graphTypeChip;
+        if (!typeKey) return;
+        if (event.shiftKey) {
+          const allOtherMuted = typeChips.every(c => c === chip || mutedTypes.has(c.dataset.graphTypeChip));
+          if (allOtherMuted) mutedTypes.clear();
+          else {
+            typeChips.forEach(c => {
+              if (c !== chip) mutedTypes.add(c.dataset.graphTypeChip);
+              else mutedTypes.delete(c.dataset.graphTypeChip);
+            });
+          }
+        } else if (mutedTypes.has(typeKey)) {
+          mutedTypes.delete(typeKey);
+        } else {
+          mutedTypes.add(typeKey);
+        }
+        typeChips.forEach(c => {
+          const muted = mutedTypes.has(c.dataset.graphTypeChip);
+          c.classList.toggle('is-muted', muted);
+          c.setAttribute('aria-pressed', String(!muted));
+        });
+        updateCountsDisplay();
+        if (tableView && !tableView.hidden) renderTableView();
+        requestDraw();
+      }, { signal });
+    });
+
+    // Accessible Table View
+    function renderTableView() {
+      if (!tableBody) return;
+      const needle = (tableFilterInput?.value || '').trim().toLowerCase();
+      const matching = viewNodes
+        .filter(n => isNodeVisible(n) && (!needle || (n.label || '').toLowerCase().includes(needle) || (n.typeLabel || '').toLowerCase().includes(needle)))
+        .sort((a, b) => (b.degree || 0) - (a.degree || 0));
+      const slice = matching.slice(0, 500);
+      tableBody.replaceChildren();
+      for (const n of slice) {
+        const tr = document.createElement('tr');
+        const tdType = document.createElement('td'); tdType.className = 'graph-table-type'; tdType.textContent = n.typeLabel;
+        const tdLabel = document.createElement('td'); tdLabel.textContent = n.label;
+        const tdLinks = document.createElement('td'); tdLinks.className = 'graph-table-links'; tdLinks.textContent = String(n.degree || 0);
+        tr.append(tdType, tdLabel, tdLinks);
+        tr.addEventListener('click', () => {
+          if (tableView) tableView.hidden = true;
+          if (tableToggle) {
+            tableToggle.classList.remove('is-active');
+            tableToggle.setAttribute('aria-expanded', 'false');
+          }
+          selectNode(n, { focusCamera: true, activateSpotlight: true });
+        });
+        tableBody.append(tr);
+      }
+      if (tableSummary) {
+        tableSummary.textContent = matching.length > slice.length
+          ? `SHOWING TOP ${slice.length} OF ${matching.length}`
+          : `${matching.length} VISIBLE NODES`;
+      }
+    }
+
+    tableToggle?.addEventListener('click', () => {
+      if (!tableView) return;
+      const nextOpen = tableView.hidden;
+      tableView.hidden = !nextOpen;
+      tableToggle.classList.toggle('is-active', nextOpen);
+      tableToggle.setAttribute('aria-expanded', String(nextOpen));
+      if (nextOpen) {
+        renderTableView();
+        tableFilterInput?.focus();
+      }
+    }, { signal });
+
+    tableFilterInput?.addEventListener('input', renderTableView, { signal });
+    tableFilterInput?.addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); }
+    }, { signal });
+
+    // Chronological Timeline Scrubber
+    function initTimeline() {
+      const dateSet = new Set();
+      for (const n of rawNodeMap.values()) {
+        if (n.type === 'article' && n.publishedUtc) {
+          const day = String(n.publishedUtc).slice(0, 10);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(day)) dateSet.add(day);
+        }
+      }
+      timelineDates = [...dateSet].sort();
+      if (!timelineBar || !timelineSlider || timelineDates.length < 2) {
+        if (timelineBar) timelineBar.hidden = true;
+        return;
+      }
+      timelineBar.hidden = false;
+      timelineSlider.min = '0';
+      timelineSlider.max = String(timelineDates.length - 1);
+      timelineSlider.value = String(timelineDates.length - 1);
+      if (timelineLabel) timelineLabel.textContent = `${timelineDates[0]} → ${timelineDates[timelineDates.length - 1]} (ALL)`;
+    }
+
+    function applyTimeline(index) {
+      timelineHiddenIds.clear();
+      if (timelineDates.length < 2) return;
+      const clamped = Math.max(0, Math.min(timelineDates.length - 1, Number(index)));
+      if (clamped >= timelineDates.length - 1) {
+        if (timelineLabel) timelineLabel.textContent = `${timelineDates[0]} → ${timelineDates[timelineDates.length - 1]} (ALL)`;
+      } else {
+        const cutoff = timelineDates[clamped];
+        const keptArticles = new Set();
+        const keptNodes = new Set();
+        for (const n of viewNodes) {
+          if (n.type === 'article') {
+            const day = n.publishedUtc ? String(n.publishedUtc).slice(0, 10) : '';
+            if (!day || day <= cutoff) {
+              keptArticles.add(n.id);
+              keptNodes.add(n.id);
+            }
+          }
+        }
+        // 2-hop pass from kept articles so detections, recommendations, and product->vendor links stay visible
+        for (let pass = 0; pass < 2; pass++) {
+          const snapshot = [...keptNodes];
+          for (const id of snapshot) {
+            for (const nbr of (neighborIds.get(id) || [])) {
+              const nbrNode = viewNodeById.get(nbr);
+              if (nbrNode && nbrNode.type !== 'article') keptNodes.add(nbr);
+            }
+          }
+        }
+        for (const n of viewNodes) {
+          if (!keptNodes.has(n.id)) timelineHiddenIds.add(n.id);
+        }
+        if (timelineLabel) timelineLabel.textContent = `≤ ${cutoff} (${keptArticles.size} ARTICLES)`;
+      }
+      updateCountsDisplay();
+      if (tableView && !tableView.hidden) renderTableView();
+      requestDraw();
+    }
+
+    timelineSlider?.addEventListener('input', () => {
+      if (timelineTimer) { clearInterval(timelineTimer); timelineTimer = 0; timelinePlayBtn?.classList.remove('is-active'); if (timelinePlayBtn) timelinePlayBtn.textContent = 'PLAY'; }
+      applyTimeline(timelineSlider.value);
+    }, { signal });
+
+    timelinePlayBtn?.addEventListener('click', () => {
+      if (timelineTimer) {
+        clearInterval(timelineTimer);
+        timelineTimer = 0;
+        timelinePlayBtn.classList.remove('is-active');
+        timelinePlayBtn.textContent = 'PLAY';
+        return;
+      }
+      if (!timelineSlider || timelineDates.length < 2) return;
+      let idx = Number(timelineSlider.value);
+      if (idx >= timelineDates.length - 1) idx = 0;
+      timelineSlider.value = String(idx);
+      applyTimeline(idx);
+      timelinePlayBtn.classList.add('is-active');
+      timelinePlayBtn.textContent = 'PAUSE';
+      timelineTimer = setInterval(() => {
+        if (disposed) { clearInterval(timelineTimer); return; }
+        idx++;
+        if (idx >= timelineDates.length) {
+          clearInterval(timelineTimer);
+          timelineTimer = 0;
+          timelinePlayBtn.classList.remove('is-active');
+          timelinePlayBtn.textContent = 'PLAY';
+          return;
+        }
+        timelineSlider.value = String(idx);
+        applyTimeline(idx);
+      }, 320);
+    }, { signal });
+
+    // Initial inspector expand & path buttons
     form.querySelector('[data-inspector-expand]')?.addEventListener('click', event => {
       const id = event.currentTarget.dataset.inspectorExpand;
       if (id) expandNodeInPlace(id);
+    }, { signal });
+    form.querySelector('[data-inspector-path-start]')?.addEventListener('click', event => {
+      const id = event.currentTarget.dataset.inspectorPathStart;
+      if (id) startPathPick(id);
     }, { signal });
 
     // Export high-resolution PNG of current view
@@ -1413,6 +1838,10 @@
       resizeObserver?.disconnect();
       cancelAnimationFrame(rafId);
       cancelAnimationFrame(animId);
+      if (timelineTimer) {
+        clearInterval(timelineTimer);
+        timelineTimer = 0;
+      }
       if (activeWorker) {
         activeWorker.terminate();
         activeWorker = null;
@@ -1421,6 +1850,7 @@
 
     // Boot graph
     rebuildViewGraph();
+    initTimeline();
     syncCanvasSize();
     if (selectedId && viewNodeById.has(selectedId)) {
       updateInspector(viewNodeById.get(selectedId));

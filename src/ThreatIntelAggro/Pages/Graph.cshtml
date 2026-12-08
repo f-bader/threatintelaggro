@@ -62,10 +62,14 @@
       <div class="graph-results-head"><div><div class="eyebrow">@(Model.Scope == "search" ? "SEARCH RESULT / 1-HOP NEIGHBORHOOD" : Model.Scope == "all" ? "FULL DATASET / ALL MATCHING EVIDENCE" : "TIME-CRITICAL THREATS / EVIDENCE CLUSTERS")</div><h2>@Model.Graph.ArticleCount @(Model.Graph.ArticleCount == 1 ? "ARTICLE" : "ARTICLES") <span class="count-chip" data-graph-count-chip>@Model.Graph.Nodes.Count NODES · @Model.Graph.Edges.Count LINKS</span></h2></div>
         <div class="graph-result-actions"><label class="graph-co-mention"><input type="checkbox" name="CoMentionsInput" value="true" checked="@Model.CoMentions" data-auto-submit /> INCLUDE CO-MENTION LINKS</label><button class="button button-secondary graph-export-image" type="button">EXPORT IMAGE</button><button class="button button-secondary" type="submit" name="handler" value="ExportData">EXPORT DATA</button></div>
       </div>
-      <div class="graph-type-filter-row"><span>VISIBLE NODE TYPES</span>@foreach (var type in GraphModel.AvailableTypes.Where(item => Model.SelectedTypes.Contains(item.Key))) { <span class="graph-kind-chip">@type.Label</span> }@if (Model.Graph.CoMentionsCapped) { <span class="graph-cap-badge" title="Per-article or total co-mention edges were capped to keep the graph responsive.">CO-MENTIONS CAPPED</span> }</div>
+      <div class="graph-type-filter-row"><span>VISIBLE NODE TYPES</span>@foreach (var type in GraphModel.AvailableTypes.Where(item => Model.SelectedTypes.Contains(item.Key))) { <button type="button" class="graph-kind-chip" data-graph-type-chip="@type.Key" aria-pressed="true" title="Click to mute or unmute; Shift+Click to isolate">@type.Label</button> }@if (Model.Graph.CoMentionsCapped) { <span class="graph-cap-badge" title="Per-article or total co-mention edges were capped to keep the graph responsive.">CO-MENTIONS CAPPED</span> }</div>
       <div class="graph-workspace">
         <div class="graph-canvas-wrap" data-default-layout="@defaultLayout">
           <canvas class="graph-canvas" data-graph-canvas tabindex="0" role="img" aria-label="Threat intelligence entity graph with @Model.Graph.Nodes.Count nodes and @Model.Graph.Edges.Count evidence links"></canvas>
+          <div class="graph-table-view" data-graph-table hidden>
+            <div class="graph-table-head"><input type="search" form="graph-hud-none" class="graph-table-filter" data-graph-table-filter placeholder="Filter visible nodes..." aria-label="Filter visible nodes" /><span class="graph-table-summary" data-graph-table-summary></span></div>
+            <div class="graph-table-scroll"><table class="graph-table"><thead><tr><th>TYPE</th><th>ENTITY / REPORT</th><th>LINKS</th></tr></thead><tbody data-graph-table-body></tbody></table></div>
+          </div>
           <script type="application/json" data-graph-payload>@Html.Raw(Model.GraphPayloadJson)</script>
           <noscript><div class="graph-noscript">JavaScript is required to render the interactive graph canvas. Use Export Data to download the @Model.Graph.Nodes.Count nodes and @Model.Graph.Edges.Count links as JSON.</div></noscript>
           <div class="graph-canvas-hud" role="toolbar" aria-label="Graph view controls">
@@ -75,6 +79,7 @@
               <button type="button" class="graph-hud-btn" data-graph-layout="lanes">LANES</button>
             </div>
             <label class="graph-hud-toggle" title="Collapse single-link leaf nodes of the same type into expandable group badges"><input type="checkbox" data-graph-group-leaves /><span>GROUP LEAVES</span></label>
+            <button type="button" class="graph-hud-standalone" data-graph-table-toggle aria-expanded="false">TABLE VIEW</button>
             <div class="graph-hud-find-wrap"><input type="search" form="graph-hud-none" class="graph-hud-find" data-graph-find placeholder="Find node in view..." aria-label="Find node in view" /><span class="graph-hud-find-count" data-graph-find-count hidden></span></div>
             <span class="graph-hud-status" data-graph-status hidden></span>
           </div>
@@ -102,6 +107,7 @@
               @if (firstExternal is not null) { <a class="small-action" href="@firstExternal" target="_blank" rel="noopener noreferrer">SOURCE ↗</a> }
               <a class="small-action" href="@firstFocus">FOCUS 1-HOP</a>
               <button type="button" class="small-action" data-inspector-expand="@first.Id">EXPAND 1-HOP</button>
+              <button type="button" class="small-action" data-inspector-path-start="@first.Id">FIND PATH TO…</button>
             }
           </div>
           <div class="graph-inspector-section"><div class="eyebrow" data-inspector-links-heading>SUPPORTING LINKS</div><div class="graph-evidence-list" data-inspector-evidence>
@@ -109,6 +115,12 @@
           </div></div>
           <div class="graph-provenance-note">DIRECT LINKS SHOW SOURCE ARTICLE EVIDENCE. DASHED LINKS ARE CO-MENTIONS ONLY; THEY DO NOT ASSERT CAUSATION OR ATTRIBUTION.</div>
         </aside>
+      </div>
+      <div class="graph-timeline-bar" data-graph-timeline-bar hidden>
+        <button type="button" class="graph-timeline-play" data-graph-timeline-play>PLAY</button>
+        <span class="graph-timeline-title">TIMELINE</span>
+        <input type="range" form="graph-hud-none" class="graph-timeline-slider" data-graph-timeline min="0" max="0" value="0" aria-label="Filter graph chronologically by article publication date" />
+        <span class="graph-timeline-label" data-graph-timeline-label>ALL DATES</span>
       </div>
       <div class="graph-legend"><span><i class="graph-legend-node"></i>NODE COLOR IS PAIRED WITH TYPE LABEL · SIZE SCALES BY LINKS</span><span><i class="graph-legend-edge"></i>DIRECT EVIDENCE LINK</span><span><i class="graph-legend-edge dashed"></i>OPTIONAL CO-MENTION</span><span class="graph-count-summary" data-graph-legend-summary>@Model.Graph.Nodes.Count NODES / @Model.Graph.Edges.Count LINKS</span></div>
     </section>

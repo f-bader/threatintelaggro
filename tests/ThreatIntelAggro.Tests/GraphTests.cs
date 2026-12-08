@@ -314,6 +314,34 @@ public sealed class GraphTests
         Assert.Equal("YARA-X 1.24.0 & Rules Update", article.Label);
     }
 
+    [Fact]
+    public void Vendor_canonicalization_merges_corporate_suffixes_and_infers_product_vendor()
+    {
+        using var fixture = DatabaseFixture.Create();
+        var db = fixture.Database;
+        InsertArticle(db, "Vendor normalization A", DateTimeOffset.UtcNow.AddDays(-1), ArticleCategories.TimeCritical, "Signal Ridge", """
+            {
+              "vendors":[{"name":"Microsoft Corp."}],
+              "products":[{"name":"Microsoft 365"}]
+            }
+            """);
+        InsertArticle(db, "Vendor normalization B", DateTimeOffset.UtcNow.AddDays(-2), ArticleCategories.TimeCritical, "Signal Ridge", """
+            {
+              "vendors":[{"name":"Microsoft"}],
+              "products":[{"name":"Microsoft Exchange","vendor_name":"Microsoft Corporation"}]
+            }
+            """);
+
+        var page = new GraphModel(db) { ScopeInput = "recent", DaysInput = 30 };
+        page.OnGet();
+
+        var vendor = Assert.Single(page.Graph.Nodes, node => node.Type == "vendor");
+        Assert.Equal("Microsoft", vendor.Label);
+        Assert.Contains(page.Graph.Edges, edge => edge.Source == "product:MICROSOFT 365" && edge.Target == vendor.Id && edge.Label == "associated vendor");
+        Assert.Contains(page.Graph.Edges, edge => edge.Source == "product:MICROSOFT EXCHANGE" && edge.Target == vendor.Id && edge.Label == "associated vendor");
+        Assert.Contains("\"publishedUtc\"", page.GraphPayloadJson);
+    }
+
     private static ThreatGraphQuery Query(
         string scope,
         string? search = null,
