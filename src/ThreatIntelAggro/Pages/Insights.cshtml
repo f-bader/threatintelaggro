@@ -5,75 +5,304 @@
     ViewContext.HttpContext.Response.Headers.Vary = "X-Review-Fragment";
     if (fragment) Layout = null;
     ViewData["Title"] = "Insights";
+    var cspNonce = ViewContext.HttpContext.Items["CspNonce"]?.ToString();
 }
 <div data-filter-panel="insights">
 <div class="page-heading insight-heading">
-  <div><div class="eyebrow"><span class="live-dot"></span> ENTITY LANDSCAPE / @Model.PeriodLabel</div><h1>Affected entities</h1><p class="subhead">Vendors, industries, and threat actors extracted from analyzed reports.</p></div>
-  <form method="get" class="insight-period-form" data-fragment-filter><label for="insight-days">TIME WINDOW</label><select id="insight-days" name="days" data-auto-submit><option value="7" selected="@(Model.Days == 7)">Last 7 days</option><option value="30" selected="@(Model.Days == 30)">Last 30 days</option><option value="90" selected="@(Model.Days == 90)">Last 90 days</option><option value="365" selected="@(Model.Days == 365)">Last 12 months</option></select><noscript><button class="small-action" type="submit">Apply</button></noscript></form>
+  <div>
+    <div class="eyebrow"><span class="live-dot"></span> ENTITY LANDSCAPE / @Model.PeriodLabel / @Model.ScopeLabel</div>
+    <h1>Affected entities</h1>
+    <p class="subhead">Vendors, industries, threat actors, MITRE TTPs, and CVEs extracted from analyzed reports.</p>
+  </div>
+  <form method="get" class="insight-filter-form" data-fragment-filter>
+    <label class="insight-filter-field">
+      <span>WINDOW</span>
+      <select id="insight-days" name="days" data-auto-submit>
+        <option value="7" selected="@(Model.Days == 7)">Last 7 days</option>
+        <option value="30" selected="@(Model.Days == 30)">Last 30 days</option>
+        <option value="90" selected="@(Model.Days == 90)">Last 90 days</option>
+        <option value="365" selected="@(Model.Days == 365)">Last 12 months</option>
+      </select>
+    </label>
+    <label class="insight-filter-field">
+      <span>SCOPE</span>
+      <select id="insight-scope" name="scope" data-auto-submit>
+        <option value="nondiscard" selected="@(Model.Scope == "nondiscard")">Non-discard@(Model.ExcludedDiscardCount > 0 ? $" (−{Model.ExcludedDiscardCount})" : "")</option>
+        <option value="critical" selected="@(Model.Scope == "critical")">Time-Critical only</option>
+        <option value="all" selected="@(Model.Scope == "all")">All analyzed</option>
+      </select>
+    </label>
+    <label class="insight-followed-toggle">
+      <input type="checkbox" name="followedOnly" value="true" checked="@Model.FollowedOnly" data-auto-submit />
+      <span>FOLLOWED ONLY</span>
+      @if (Model.FollowedTotalCount > 0)
+      {
+        <span class="insight-toggle-count">@Model.FollowedTotalCount</span>
+      }
+    </label>
+    <noscript><button class="small-action" type="submit">Apply</button></noscript>
+  </form>
 </div>
 
+@if (Model.FollowedTotalCount > 0)
+{
+  <section class="followed-impact-strip" aria-label="Watched stack impact">
+    <div class="followed-impact-summary">
+      <span class="followed-impact-badge"><span class="category-swatch" aria-hidden="true"></span> WATCHED STACK IMPACT</span>
+      <span class="followed-impact-copy">
+        <strong>@Model.FollowedMatchedCount</strong> of @Model.FollowedTotalCount followed entities matched in
+        <strong>@Model.FollowedReportCount</strong> reports
+        @if (Model.FollowedCriticalCount > 0)
+        {
+          <span class="followed-critical-note">(@Model.FollowedCriticalCount Time-Critical)</span>
+        }
+      </span>
+    </div>
+    @if (Model.FollowedHits.Count > 0)
+    {
+      <div class="followed-impact-chips">
+        @foreach (var hit in Model.FollowedHits)
+        {
+          if (!string.IsNullOrEmpty(hit.EntityKey))
+          {
+            <button type="button" class="followed-chip" data-followed-chip="@hit.EntityKey" title="@hit.Kind: @hit.Name (@hit.ArticleCount reports, @hit.CriticalCount critical)">
+              <span>@hit.Name</span>
+              <span class="followed-chip-count">@hit.ArticleCount</span>
+            </button>
+          }
+          else
+          {
+            <a class="followed-chip" asp-page="/Inbox" asp-route-state="all" asp-route-product="@hit.Name" title="Product: @hit.Name (@hit.ArticleCount reports)">
+              <span>@hit.Name</span>
+              <span class="followed-chip-count">@hit.ArticleCount</span>
+            </a>
+          }
+        }
+      </div>
+    }
+  </section>
+}
+
 <section class="stat-grid insight-stats" aria-label="Entity overview">
-  <div class="stat-card"><div class="stat-index" aria-hidden="true"></div><div class="stat-label">REPORTS WITH ENTITIES</div><div class="stat-value">@Model.ArticleCount.ToString("N0")<span class="unit-mark">REPORTS</span></div><div class="stat-note">Unique analyzed articles in this window</div><div class="metric-bar"><i style="width:@(Model.ArticleCount == 0 ? 0 : Math.Min(100, Model.ArticleCount))%"></i></div></div>
+  <div class="stat-card">
+    <div class="stat-index" aria-hidden="true"></div>
+    <div class="stat-label">REPORTS WITH ENTITIES</div>
+    <div class="stat-value">@Model.ArticleCount.ToString("N0")<span class="unit-mark">REPORTS</span></div>
+    <div class="stat-note">@Model.ReportCoveragePercent% of @Model.ScopedAnalyzedCount.ToString("N0") scoped articles</div>
+    <div class="metric-bar"><i style="width:@Model.ReportCoveragePercent%"></i></div>
+  </div>
   @foreach (var category in Model.Categories)
   {
-    <div class="stat-card"><div class="stat-index" aria-hidden="true"></div><div class="stat-label">@category.Label</div><div class="stat-value">@category.EntityCount.ToString("N0")<span class="unit-mark">ENTITIES</span></div><div class="stat-note">Distinct names in analyzed reports</div><div class="metric-bar"><i style="width:@(category.EntityCount == 0 ? 0 : Math.Min(100, category.EntityCount * 5))%"></i></div></div>
+    var barClass = $"insight-bar-{category.Key}";
+    <div class="stat-card">
+      <div class="stat-index insight-stat-index-@category.Key" aria-hidden="true"></div>
+      <div class="stat-label">@category.Label</div>
+      <div class="stat-value">@category.EntityCount.ToString("N0")<span class="unit-mark">ENTITIES</span></div>
+      <div class="stat-note">Top 15 = @category.Top15SharePercent% · @category.SingleMentionCount single-mention</div>
+      <div class="metric-bar"><i class="@barClass" style="width:@category.Top15SharePercent%"></i></div>
+    </div>
   }
 </section>
 
 <section class="insight-layout" aria-label="Entity insights">
   <section class="panel insight-map-panel">
-    <div class="panel-head insight-panel-head"><div class="panel-title"><span class="section-index" aria-hidden="true">Σ</span><div><div class="eyebrow">UNIQUE ARTICLES PER ENTITY</div><h2>Entity volume</h2></div></div><span class="quiet-label">TILE AREA ≈ REPORT COUNT</span></div>
-    <div class="insight-category-toggles" role="group" aria-label="Show or hide entity categories">
-      @foreach (var category in Model.Categories)
-      {
-        <label class="insight-category-toggle insight-toggle-@category.Key"><input type="checkbox" checked data-entity-toggle="@category.Key"/><span class="category-swatch" aria-hidden="true"></span><span>@category.Label</span><span class="insight-toggle-count">@category.EntityCount</span></label>
-      }
-      <button class="insight-clear-entity-filter" type="button" data-clear-entity-filter hidden>CLEAR ENTITY FILTER</button>
+    <div class="panel-head insight-panel-head">
+      <div class="panel-title">
+        <span class="section-index" aria-hidden="true">Σ</span>
+        <div>
+          <div class="eyebrow">UNIQUE ARTICLES PER ENTITY</div>
+          <h2>Entity volume</h2>
+        </div>
+      </div>
+      <div class="insight-view-controls">
+        <div class="insight-view-switch" role="group" aria-label="Entity volume view">
+          <button type="button" class="insight-switch-btn is-active" data-volume-view="treemap" aria-pressed="true">TREEMAP (TOP @InsightsModel.DefaultTreemapLimit)</button>
+          <button type="button" class="insight-switch-btn" data-volume-view="bars" aria-pressed="false">BARS</button>
+        </div>
+      </div>
     </div>
-    <p class="insight-map-note" data-entity-filter-status aria-live="polite"><span data-entity-filter-message>Select an entity to focus the map on its co-mentioned entities. Category colors identify the entity type.</span> <a class="insight-related-articles" data-related-articles hidden>SHOW RELATED ARTICLES ↗</a></p>
-    <div class="entity-inspector" data-entity-inspector aria-live="polite" aria-atomic="true">
-      <span class="entity-inspector-swatch" data-inspector-swatch aria-hidden="true"></span>
-      <span class="entity-inspector-category" data-inspector-category>ENTITY DETAILS</span>
-      <span class="entity-inspector-name" data-inspector-name>Hover, focus, or select a tile to identify it.</span>
-      <span class="entity-inspector-count" data-inspector-count></span>
-    </div>
-    <div class="entity-treemap" data-entity-map role="group" aria-label="Entity volume treemap; tile area is proportional to unique article count">
-      @foreach (var tile in Model.TreemapTiles())
-      {
-        var entity = tile.Entity;
-        var category = Model.Categories.Single(item => item.Key == entity.CategoryKey);
-        var articlesHref = entity.CategoryKey switch
+
+    <div class="insight-volume-toolbar">
+      <div class="insight-category-toggles" role="group" aria-label="Show or hide entity categories">
+        @foreach (var category in Model.Categories)
         {
-          "vendors" => Url.Page("/Inbox", new { state = "all", vendor = entity.Name }),
-          "industries" => Url.Page("/Inbox", new { state = "all", industry = entity.Name }),
-          _ => Url.Page("/Inbox", new { state = "all", threatActor = entity.Name })
-        };
-        <button class="entity-tile insight-category-@category.Key" type="button" style="@tile.Style" data-entity-category="@category.Key" data-entity-category-label="@category.Label" data-entity-name="@entity.Name" data-entity-key="@Model.EntityKey(entity)" data-entity-related="@Model.RelatedEntityKeysJson(entity)" data-articles-href="@articlesHref" data-article-count="@entity.ArticleCount" aria-pressed="false" aria-label="@category.Label: @entity.Name, @entity.ArticleCount unique articles" title="@category.Label: @entity.Name · @entity.ArticleCount unique articles">
-          <span class="entity-tile-category">@category.Label</span><span class="entity-tile-name">@entity.Name</span><span class="entity-tile-count">@entity.ArticleCount.ToString("N0") @(entity.ArticleCount == 1 ? "ARTICLE" : "ARTICLES")</span>
-        </button>
-      }
-      <div class="entity-treemap-empty" data-entity-map-empty hidden>Enable a category to view entity volume.</div>
+          <label class="insight-category-toggle insight-toggle-@category.Key">
+            <input type="checkbox" checked data-entity-toggle="@category.Key" />
+            <span class="category-swatch" aria-hidden="true"></span>
+            <span>@category.Label</span>
+            <span class="insight-toggle-count">@category.EntityCount</span>
+          </label>
+        }
+        <button class="insight-clear-entity-filter" type="button" data-clear-entity-filter hidden>CLEAR FILTER</button>
+      </div>
+      <div class="insight-entity-search-wrap">
+        <input type="search" class="insight-entity-search" data-entity-search placeholder="Filter @Model.AllEntities.Count entities..." aria-label="Filter entities" />
+      </div>
     </div>
+
     @if (Model.ArticleCount == 0)
     {
-      <div class="insight-empty-state"><h3>No analyzed entity data in this time window</h3><p>As articles are analyzed, their affected vendors, industries, and threat actors will appear here.</p><a class="button button-secondary" asp-page="/Inbox">OPEN ARTICLE INBOX</a></div>
+      <div class="insight-empty-state">
+        <h3>No analyzed entity data in this scope</h3>
+        <p>As articles are analyzed, or when filters are widened, affected vendors, industries, and threat actors will appear here.</p>
+        <a class="button button-secondary" asp-page="/Inbox">OPEN ARTICLE INBOX</a>
+      </div>
+    }
+    else
+    {
+      <p class="insight-map-note" data-entity-filter-status aria-live="polite">
+        <span data-entity-filter-message>Select an entity to focus on its co-mentioned entities. Treemap shows top @InsightsModel.DefaultTreemapLimit + long-tail group.</span>
+      </p>
+
+      <div class="entity-inspector" data-entity-inspector aria-live="polite" aria-atomic="true">
+        <span class="entity-inspector-swatch" data-inspector-swatch aria-hidden="true"></span>
+        <span class="entity-inspector-category" data-inspector-category>ENTITY DETAILS</span>
+        <span class="entity-inspector-name" data-inspector-name>Hover, focus, or select a tile to inspect or pivot.</span>
+        <span class="entity-inspector-meta">
+          <span class="entity-inspector-count" data-inspector-count></span>
+          <a class="insight-inspector-action" data-related-articles hidden>INBOX ↗</a>
+          <a class="insight-inspector-action" data-related-graph hidden>GRAPH ↗</a>
+        </span>
+      </div>
+
+      <div class="entity-treemap" data-entity-map role="group" aria-label="Entity volume treemap capped at top @InsightsModel.DefaultTreemapLimit entities">
+        @foreach (var tile in Model.TreemapTiles())
+        {
+          var entity = tile.Entity;
+          if (entity.IsOther)
+          {
+            <button class="entity-tile insight-category-other" type="button" style="@tile.Style" data-other-tile="true" aria-label="Show @entity.OtherCount remaining long-tail entities in ranked list" title="Click to browse @entity.OtherCount remaining entities">
+              <span class="entity-tile-category">LONG TAIL</span>
+              <span class="entity-tile-name">@entity.Name</span>
+              <span class="entity-tile-count">OPEN LIST →</span>
+            </button>
+          }
+          else
+          {
+            <button class="entity-tile insight-category-@entity.CategoryKey" type="button" style="@tile.Style"
+                    data-entity-category="@entity.CategoryKey"
+                    data-entity-category-label="@entity.CategoryLabel"
+                    data-entity-name="@entity.Name"
+                    data-entity-key="@Model.EntityKey(entity)"
+                    data-entity-related="@Model.RelatedEntityKeysJson(entity)"
+                    data-articles-href="@Model.InboxHrefFor(entity)"
+                    data-graph-href="@Model.GraphHrefFor(entity.Name)"
+                    data-article-count="@entity.ArticleCount"
+                    aria-pressed="false"
+                    aria-label="@entity.CategoryLabel: @entity.Name, @entity.ArticleCount unique articles"
+                    title="@entity.CategoryLabel: @entity.Name · @entity.ArticleCount unique articles">
+              <span class="entity-tile-category">@entity.CategoryLabel</span>
+              <span class="entity-tile-name">@entity.Name</span>
+              <span class="entity-tile-count">@entity.ArticleCount.ToString("N0") @(entity.ArticleCount == 1 ? "ARTICLE" : "ARTICLES")</span>
+            </button>
+          }
+        }
+        <div class="entity-treemap-empty" data-entity-map-empty hidden>Enable a category or adjust search to view entity volume.</div>
+      </div>
+
+      <div class="entity-bars-view" data-entity-bars hidden>
+        <div class="entity-bars-list" data-entity-bars-list></div>
+        <div class="entity-long-tail" data-long-tail-container hidden>
+          <button type="button" class="entity-long-tail-toggle" data-long-tail-toggle aria-expanded="false">
+            <span data-long-tail-summary></span>
+            <span data-long-tail-chevron>SHOW MORE ▾</span>
+          </button>
+          <div class="entity-long-tail-drawer" data-long-tail-drawer hidden></div>
+        </div>
+      </div>
     }
     <p class="insight-disclaimer">Entity mentions summarize extracted reporting. A shared article mention does not by itself establish a direct relationship.</p>
   </section>
 
   <aside class="insight-side-column">
     <section class="panel insight-activity-panel">
-      <div class="panel-head"><div><div class="eyebrow">REPORTING PACE</div><h2>Entity activity</h2></div><span class="quiet-label">12 PERIODS</span></div>
-      <div class="insight-activity-chart" role="img" aria-label="Line chart of analyzed articles with entities over the @Model.Days day time window">
-        <svg viewBox="0 0 520 166" preserveAspectRatio="none" aria-hidden="true" focusable="false">
-          <defs><linearGradient id="insight-area-gradient" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#4bb9ca" stop-opacity=".28"/><stop offset="100%" stop-color="#4bb9ca" stop-opacity=".015"/></linearGradient></defs>
-          <line class="insight-activity-grid" x1="38" y1="40" x2="496" y2="40"/><line class="insight-activity-grid" x1="38" y1="86" x2="496" y2="86"/><line class="insight-activity-grid" x1="38" y1="132" x2="496" y2="132"/>
-          <text class="insight-activity-axis-label" x="31" y="43" text-anchor="end">@Model.Activity.Max(bucket => bucket.ArticleCount)</text><text class="insight-activity-axis-label" x="31" y="89" text-anchor="end">@((int)Math.Ceiling(Model.Activity.Max(bucket => bucket.ArticleCount) / 2d))</text><text class="insight-activity-axis-label" x="31" y="135" text-anchor="end">0</text>
-          <polygon class="insight-activity-area" points="@Model.ActivityAreaPoints"/><polyline class="insight-activity-line" points="@Model.ActivityLinePoints"/>
+      <div class="panel-head">
+        <div class="panel-title">
+          <span class="section-index" aria-hidden="true">▤</span>
+          <div>
+            <div class="eyebrow">REPORTING PACE</div>
+            <h2>Entity activity</h2>
+          </div>
+        </div>
+        <span class="quiet-label">12 PERIODS</span>
+      </div>
+
+      <div class="insight-activity-legend" role="group" aria-label="Toggle activity lines">
+        <label class="activity-legend-item is-all"><input type="checkbox" checked data-activity-series="all" /><span class="legend-line"></span><span>All</span></label>
+        <label class="activity-legend-item is-critical"><input type="checkbox" checked data-activity-series="critical" /><span class="legend-line"></span><span>Time-Critical</span></label>
+        <label class="activity-legend-item is-novel"><input type="checkbox" checked data-activity-series="novel" /><span class="legend-line"></span><span>Novel / IOC</span></label>
+        <label class="activity-legend-item is-existing"><input type="checkbox" checked data-activity-series="existing" /><span class="legend-line"></span><span>Existing</span></label>
+      </div>
+
+      <div class="insight-activity-readout" data-activity-readout aria-live="polite">
+        Hover or focus a period to inspect priority breakdown.
+      </div>
+
+      <div class="insight-activity-chart" role="img" aria-label="Multi-line chart of analyzed articles with entities over the @Model.Days day time window">
+        <svg viewBox="0 0 460 190" preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="insight-area-gradient" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0%" stop-color="#4bb9ca" stop-opacity=".28" />
+              <stop offset="100%" stop-color="#4bb9ca" stop-opacity=".015" />
+            </linearGradient>
+          </defs>
+          <line class="insight-activity-grid" x1="44" y1="24" x2="444" y2="24" />
+          <line class="insight-activity-grid" x1="44" y1="86" x2="444" y2="86" />
+          <line class="insight-activity-grid" x1="44" y1="148" x2="444" y2="148" />
+          @{
+            var activityMax = Model.Activity.Count == 0 ? 0 : Model.Activity.Max(bucket => bucket.ArticleCount);
+          }
+          @if (activityMax > 0)
+          {
+            @:<text class="insight-activity-axis-label" x="36" y="28" text-anchor="end">@activityMax</text>
+            @:<text class="insight-activity-axis-label" x="36" y="90" text-anchor="end">@((int)Math.Ceiling(activityMax / 2d))</text>
+          }
+          <text class="insight-activity-axis-label" x="36" y="152" text-anchor="end">0</text>
+
+          <g data-series-group="existing">
+            <polyline class="insight-activity-line insight-line-existing" points="@Model.ActivityExistingPoints" />
+            @foreach (var bucket in Model.Activity)
+            {
+              <circle class="insight-activity-point insight-point-existing" cx="@bucket.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" cy="@bucket.ExistingY.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" r="2.2" />
+            }
+          </g>
+          <g data-series-group="novel">
+            <polyline class="insight-activity-line insight-line-novel" points="@Model.ActivityNovelPoints" />
+            @foreach (var bucket in Model.Activity)
+            {
+              <circle class="insight-activity-point insight-point-novel" cx="@bucket.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" cy="@bucket.NovelY.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" r="2.2" />
+            }
+          </g>
+          <g data-series-group="critical">
+            <polyline class="insight-activity-line insight-line-critical" points="@Model.ActivityCriticalPoints" />
+            @foreach (var bucket in Model.Activity)
+            {
+              <circle class="insight-activity-point insight-point-critical" cx="@bucket.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" cy="@bucket.CriticalY.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" r="2.5" />
+            }
+          </g>
+          <g data-series-group="all">
+            <polygon class="insight-activity-area" points="@Model.ActivityAreaPoints" />
+            <polyline class="insight-activity-line" points="@Model.ActivityLinePoints" />
+            @foreach (var bucket in Model.Activity)
+            {
+              <circle class="insight-activity-point" cx="@bucket.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" cy="@bucket.Y.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" r="3" />
+            }
+          </g>
           @foreach (var bucket in Model.Activity)
           {
-            <circle class="insight-activity-point" cx="@bucket.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" cy="@bucket.Y.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)" r="3"><title>@bucket.ArticleCount articles around @bucket.Label</title></circle>
             @Html.Raw(Model.ActivityDateLabelMarkup(bucket))
+            <rect class="insight-activity-hit"
+                  x="@((bucket.X - 18).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture))"
+                  y="16" width="36" height="140"
+                  tabindex="0"
+                  data-activity-bucket
+                  data-range="@bucket.DateRangeLabel"
+                  data-all="@bucket.ArticleCount"
+                  data-critical="@bucket.CriticalCount"
+                  data-novel="@bucket.NovelCount"
+                  data-existing="@bucket.ExistingCount">
+              <title>@bucket.DateRangeLabel: @bucket.ArticleCount all (@bucket.CriticalCount critical, @bucket.NovelCount novel/IOC, @bucket.ExistingCount existing)</title>
+            </rect>
           }
         </svg>
       </div>
@@ -81,7 +310,16 @@
     </section>
 
     <section class="panel insight-rising-panel">
-      <div class="panel-head"><div><div class="eyebrow">CURRENT VS PRIOR WINDOW</div><h2>Recently rising</h2></div><span class="quiet-label">DELTA / CURRENT</span></div>
+      <div class="panel-head">
+        <div class="panel-title">
+          <span class="section-index" aria-hidden="true">↗</span>
+          <div>
+            <div class="eyebrow">CURRENT VS PRIOR WINDOW</div>
+            <h2>Recently rising</h2>
+          </div>
+        </div>
+        <span class="quiet-label">@(Model.HasPriorWindowData ? "DELTA / CURRENT" : "NEW VOLUME")</span>
+      </div>
       @if (Model.RisingEntities.Count == 0)
       {
         <p class="insight-no-risers">No entities increased versus the preceding window.</p>
@@ -91,69 +329,258 @@
         <ol class="insight-rising-list">
           @foreach (var entity in Model.RisingEntities)
           {
-            var href = entity.CategoryKey switch
-            {
-              "vendors" => Url.Page("/Inbox", new { state = "all", vendor = entity.Name }),
-              "industries" => Url.Page("/Inbox", new { state = "all", industry = entity.Name }),
-              _ => Url.Page("/Inbox", new { state = "all", threatActor = entity.Name })
-            };
-            <li><span class="insight-rising-category">@entity.CategoryLabel</span><a href="@href">@entity.Name</a><span class="insight-rising-count"><span class="insight-change-positive">+@entity.Change</span><small>/ @entity.ArticleCount</small></span></li>
+            <li>
+              <span class="insight-rising-category insight-category-@entity.CategoryKey">
+                <span class="category-swatch" aria-hidden="true"></span>
+                <span>@entity.CategoryLabel</span>
+              </span>
+              <a href="@Model.InboxHrefFor(entity)">@entity.Name</a>
+              <span class="insight-rising-count">
+                @if (!Model.HasPriorWindowData || entity.IsNew)
+                {
+                  <span class="insight-new-badge">NEW</span>
+                  <span>@entity.ArticleCount</span>
+                }
+                else
+                {
+                  <span class="insight-change-positive">+@entity.Change</span>
+                  <small>/ @entity.ArticleCount</small>
+                }
+              </span>
+            </li>
           }
         </ol>
       }
-      <p class="insight-chart-footnote">Change from the preceding window / current unique article count.</p>
+      <p class="insight-chart-footnote">
+        @(Model.HasPriorWindowData
+            ? "Change from the preceding window / current unique article count."
+            : $"Prior {Model.Days}-day window has no scoped reports — showing newly emerging entities.")
+      </p>
     </section>
   </aside>
 </section>
 
+<section class="insight-intel-grid" aria-label="Behavioral and vulnerability intelligence">
+  <section class="panel insight-mitre-panel">
+    <div class="panel-head">
+      <div class="panel-title">
+        <span class="section-index" aria-hidden="true">⌘</span>
+        <div>
+          <div class="eyebrow">NORMALIZED TECHNIQUE IDs · DETECTION COVERAGE</div>
+          <h2>Top MITRE ATT&amp;CK</h2>
+        </div>
+      </div>
+      <span class="quiet-label">@Model.CanonicalMitreCount CANONICAL</span>
+    </div>
+    @if (Model.TopMitreTechniques.Count == 0)
+    {
+      <p class="insight-no-risers">No MITRE ATT&amp;CK mappings extracted in this scope.</p>
+    }
+    else
+    {
+      var maxMitre = Math.Max(1, Model.TopMitreTechniques[0].ArticleCount);
+      <div class="insight-ranked-rows">
+        @foreach (var tech in Model.TopMitreTechniques)
+        {
+          var pct = Math.Max(4, (int)Math.Round(100d * tech.ArticleCount / maxMitre));
+          <div class="insight-ranked-row">
+            <div class="insight-ranked-head">
+              <div class="insight-ranked-label">
+                <a class="insight-id-chip" href="@Model.GraphHrefFor(tech.Id)">@tech.Id</a>
+                <a class="insight-ranked-name" asp-page="/Inbox" asp-route-state="all" asp-route-mitre="@tech.RawFilterValue" title="@tech.Name">@tech.Name</a>
+              </div>
+              <div class="insight-ranked-meta">
+                @if (tech.DetectionCount > 0)
+                {
+                  <a class="insight-coverage-pill has-coverage" asp-page="/Detections" asp-route-search="@tech.Id">@tech.DetectionCount @(tech.DetectionCount == 1 ? "detection" : "detections")</a>
+                }
+                else
+                {
+                  <a class="insight-coverage-pill is-gap" asp-page="/Detections" asp-route-search="@tech.Id">0 detections · GAP</a>
+                }
+                <strong class="insight-ranked-count">@tech.ArticleCount</strong>
+              </div>
+            </div>
+            <div class="insight-ranked-bar"><i style="width:@pct%"></i></div>
+          </div>
+        }
+      </div>
+    }
+    <p class="insight-chart-footnote">Deduplicates @Model.RawMitreCount raw mappings to @Model.CanonicalMitreCount IDs and checks active detection ideas.</p>
+  </section>
+
+  <section class="panel insight-objects-panel">
+    <div class="panel-head">
+      <div class="panel-title">
+        <span class="section-index" aria-hidden="true">◈</span>
+        <div>
+          <div class="eyebrow">EXTRACTED THREAT OBJECTS</div>
+          <h2>CVEs, malware &amp; campaigns</h2>
+        </div>
+      </div>
+      <span class="quiet-label">TOP 8 PER TAB</span>
+    </div>
+    <div class="insight-subtabs" role="tablist" aria-label="Threat object category">
+      <button type="button" role="tab" class="insight-subtab-btn is-active" data-obj-tab="cves" aria-selected="true">CVES <span>@Model.DistinctCveCount</span></button>
+      <button type="button" role="tab" class="insight-subtab-btn" data-obj-tab="malware" aria-selected="false">MALWARE <span>@Model.DistinctMalwareCount</span></button>
+      <button type="button" role="tab" class="insight-subtab-btn" data-obj-tab="campaigns" aria-selected="false">CAMPAIGNS <span>@Model.DistinctCampaignCount</span></button>
+      <button type="button" role="tab" class="insight-subtab-btn" data-obj-tab="countries" aria-selected="false">COUNTRIES <span>@Model.DistinctCountryCount</span></button>
+    </div>
+
+    @{
+      var objectTabs = new (string Key, string EmptyText, IReadOnlyList<ThreatObjectInsight> Items)[]
+      {
+        ("cves", "No CVE identifiers extracted in this scope.", Model.TopCves),
+        ("malware", "No malware families extracted in this scope.", Model.TopMalware),
+        ("campaigns", "No named campaigns extracted in this scope.", Model.TopCampaigns),
+        ("countries", "No targeted countries extracted in this scope.", Model.TopCountries)
+      };
+    }
+
+    @foreach (var tab in objectTabs)
+    {
+      <div class="insight-obj-panel" data-obj-panel="@tab.Key" hidden="@(tab.Key != "cves")">
+        @if (tab.Items.Count == 0)
+        {
+          <p class="insight-no-risers">@tab.EmptyText</p>
+        }
+        else
+        {
+          var maxObj = Math.Max(1, tab.Items[0].ArticleCount);
+          <div class="insight-ranked-rows">
+            @foreach (var item in tab.Items)
+            {
+              var pct = Math.Max(4, (int)Math.Round(100d * item.ArticleCount / maxObj));
+              <div class="insight-ranked-row">
+                <div class="insight-ranked-head">
+                  <div class="insight-ranked-label">
+                    <a class="insight-ranked-name" href="@Model.GraphHrefFor(item.Name)">@item.Name</a>
+                    @if (!string.IsNullOrWhiteSpace(item.Subtitle))
+                    {
+                      <span class="insight-ranked-sub">@item.Subtitle</span>
+                    }
+                  </div>
+                  <div class="insight-ranked-meta">
+                    @if (item.CriticalCount > 0)
+                    {
+                      <span class="insight-critical-pill">@item.CriticalCount CRITICAL</span>
+                    }
+                    <strong class="insight-ranked-count">@item.ArticleCount</strong>
+                  </div>
+                </div>
+                <div class="insight-ranked-bar @(item.CriticalCount > 0 ? "is-critical" : "")"><i style="width:@pct%"></i></div>
+              </div>
+            }
+          </div>
+        }
+      </div>
+    }
+    <p class="insight-chart-footnote">Click any CVE, malware family, campaign, or country to explore its neighborhood in Graph.</p>
+  </section>
+</section>
+
 <section class="panel co-mention-panel" aria-labelledby="co-mention-title">
   <div class="panel-head co-mention-head">
-    <div class="panel-title"><span class="section-index" aria-hidden="true">×</span><div><div class="eyebrow">ARTICLE-LEVEL OVERLAP / @Model.PeriodLabel</div><h2 id="co-mention-title">Co-mention matrix</h2></div></div>
-    <span class="quiet-label">TOP 4 PER CATEGORY</span>
-  </div>
-  <p class="co-mention-intro">Each cell counts unique articles that mention both entities. Non-zero cross-category cells open matching articles.</p>
-  @if (Model.CoMentionEntities.Count == 0)
-  {
-    <div class="co-mention-empty">The matrix will populate when analyzed reports contain at least two entities.</div>
-  }
-  else
-  {
-    <div class="co-mention-scroll" role="region" aria-label="Scrollable co-mention matrix" tabindex="0">
-      <table class="co-mention-table">
-        <caption class="sr-only">Unique article co-mention counts for the top four vendors, industries, and threat actors.</caption>
-        <thead><tr><th class="co-mention-corner" scope="col">ENTITY</th>
-          @foreach (var column in Model.CoMentionEntities)
-          {
-            <th class="co-mention-column co-mention-@column.CategoryKey" data-matrix-category-head="@column.CategoryKey" data-entity-key="@Model.EntityKey(column)" scope="col" title="@column.CategoryLabel: @column.Name"><span class="co-mention-category-label">@column.CategoryLabel</span><span class="co-mention-column-name">@column.Name</span></th>
-          }
-        </tr></thead>
-        <tbody>
-          @foreach (var row in Model.CoMentionRows)
-          {
-            <tr data-matrix-row-category="@row.Entity.CategoryKey" data-entity-key="@Model.EntityKey(row.Entity)"><th class="co-mention-row-name co-mention-@row.Entity.CategoryKey" data-matrix-category-row="@row.Entity.CategoryKey" scope="row"><span class="co-mention-category-label">@row.Entity.CategoryLabel</span><span>@row.Entity.Name</span></th>
-              @foreach (var cell in row.Cells)
-              {
-                var count = cell.ArticleCount;
-                var isCrossCategory = row.Entity.CategoryKey != cell.Entity.CategoryKey;
-                var vendor = row.Entity.CategoryKey == "vendors" ? row.Entity.Name : cell.Entity.CategoryKey == "vendors" ? cell.Entity.Name : null;
-                var industry = row.Entity.CategoryKey == "industries" ? row.Entity.Name : cell.Entity.CategoryKey == "industries" ? cell.Entity.Name : null;
-                var actor = row.Entity.CategoryKey == "actors" ? row.Entity.Name : cell.Entity.CategoryKey == "actors" ? cell.Entity.Name : null;
-                var href = count > 0 && isCrossCategory ? Url.Page("/Inbox", new { state = "all", vendor, industry, threatActor = actor }) : null;
-                <td data-matrix-cell data-matrix-row-category="@row.Entity.CategoryKey" data-matrix-column-category="@cell.Entity.CategoryKey" title="@(count.HasValue ? $"{row.Entity.Name} and {cell.Entity.Name}: {count} shared articles" : "Same entity")" style="--co-mention-opacity:@Model.CoMentionOpacity(count)">
-                  @if (count is null) { <span class="co-mention-diagonal">·</span> }
-                  else if (count > 0 && href is not null) { <a href="@href" aria-label="@row.Entity.Name and @cell.Entity.Name, @count shared articles">@count</a> }
-                  else if (count > 0) { <span>@count</span> }
-                  else { <span class="co-mention-zero">—</span> }
-                </td>
-              }
-            </tr>
-          }
-        </tbody>
-      </table>
+    <div class="panel-title">
+      <span class="section-index" aria-hidden="true">×</span>
+      <div>
+        <div class="eyebrow">BIPARTITE ARTICLE OVERLAP / @Model.PeriodLabel</div>
+        <h2 id="co-mention-title">Co-mention matrix</h2>
+      </div>
     </div>
-    <div class="co-mention-legend"><span>FEWER</span><i class="co-mention-legend-low"></i><i class="co-mention-legend-mid"></i><i class="co-mention-legend-high"></i><span>MORE SHARED ARTICLES</span><span class="co-mention-maximum">MAX @Model.CoMentionMaximum</span></div>
-    <p class="insight-disclaimer co-mention-disclaimer">Co-mentions reflect shared reporting only; they do not establish causation, targeting, or a confirmed relationship. Same-category cells are informational.</p>
+    <div class="insight-view-switch" role="tablist" aria-label="Co-mention category pair">
+      @foreach (var matrix in Model.BipartiteMatrices)
+      {
+        <button type="button" role="tab" class="insight-switch-btn @(matrix.Id == "vi" ? "is-active" : "")" data-matrix-pair="@matrix.Id" aria-selected="@(matrix.Id == "vi" ? "true" : "false")">@matrix.Title</button>
+      }
+    </div>
+  </div>
+
+  <div class="co-mention-bar">
+    <p class="co-mention-intro">Each cell counts unique articles mentioning both entities. Non-zero cells open matching articles in Inbox.</p>
+    <span class="co-mention-hover-readout" data-matrix-readout aria-live="polite">Hover a cell to inspect pair overlap</span>
+  </div>
+
+  @foreach (var matrix in Model.BipartiteMatrices)
+  {
+    <div data-matrix-panel="@matrix.Id" hidden="@(matrix.Id != "vi")">
+      @if (matrix.Rows.Count == 0 || matrix.Columns.Count == 0)
+      {
+        <div class="co-mention-empty">Not enough co-mentioned entities in @matrix.Title for this scope.</div>
+      }
+      else
+      {
+        <div class="co-mention-scroll" role="region" aria-label="@matrix.Title co-mention matrix" tabindex="0">
+          <table class="co-mention-table" data-matrix-table>
+            <caption class="sr-only">Unique article co-mention counts for @matrix.Title.</caption>
+            <thead>
+              <tr>
+                <th class="co-mention-corner" scope="col">@matrix.RowLabel \ @matrix.ColLabel</th>
+                @for (var colIndex = 0; colIndex < matrix.Columns.Count; colIndex++)
+                {
+                  var column = matrix.Columns[colIndex];
+                  <th class="co-mention-column co-mention-@column.CategoryKey"
+                      data-matrix-col="@colIndex"
+                      data-entity-key="@Model.EntityKey(column)"
+                      scope="col"
+                      title="@column.CategoryLabel: @column.Name">
+                    <span class="co-mention-category-label">@column.CategoryLabel</span>
+                    <span class="co-mention-column-name">@column.Name</span>
+                  </th>
+                }
+              </tr>
+            </thead>
+            <tbody>
+              @for (var rowIndex = 0; rowIndex < matrix.Rows.Count; rowIndex++)
+              {
+                var row = matrix.Rows[rowIndex];
+                <tr data-matrix-row="@rowIndex" data-entity-key="@Model.EntityKey(row.RowEntity)">
+                  <th class="co-mention-row-name co-mention-@row.RowEntity.CategoryKey" scope="row">
+                    <span class="co-mention-category-label">@row.RowEntity.CategoryLabel</span>
+                    <span>@row.RowEntity.Name</span>
+                  </th>
+                  @for (var colIndex = 0; colIndex < row.Cells.Count; colIndex++)
+                  {
+                    var cell = row.Cells[colIndex];
+                    var count = cell.ArticleCount;
+                    <td data-matrix-cell
+                        data-row-idx="@rowIndex"
+                        data-col-idx="@colIndex"
+                        data-row-name="@row.RowEntity.Name"
+                        data-col-name="@cell.ColumnEntity.Name"
+                        data-count="@count"
+                        data-col-entity-key="@Model.EntityKey(cell.ColumnEntity)"
+                        title="@row.RowEntity.Name and @cell.ColumnEntity.Name: @count shared articles"
+                        style="--co-mention-opacity:@Model.BipartiteOpacity(count, matrix.Maximum)">
+                      @if (count > 0 && cell.Href is not null)
+                      {
+                        <a href="@cell.Href" aria-label="@row.RowEntity.Name and @cell.ColumnEntity.Name, @count shared articles">@count</a>
+                      }
+                      else
+                      {
+                        <span class="co-mention-zero">—</span>
+                      }
+                    </td>
+                  }
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+        <div class="co-mention-legend">
+          <span>FEWER</span>
+          <i class="co-mention-legend-low"></i>
+          <i class="co-mention-legend-mid"></i>
+          <i class="co-mention-legend-high"></i>
+          <span>MORE SHARED ARTICLES</span>
+          <span class="co-mention-maximum">MAX @matrix.Maximum</span>
+        </div>
+      }
+    </div>
   }
+  <p class="insight-disclaimer co-mention-disclaimer">Co-mentions reflect shared reporting only; they do not establish causation, targeting, or a confirmed relationship.</p>
 </section>
+
+<script type="application/json" id="insights-entity-data" nonce="@cspNonce">@Html.Raw(Model.EntityDataJson)</script>
 </div>
 @if (!fragment) { <script defer src="~/js/insights.js" asp-append-version="true"></script> }
