@@ -5,6 +5,9 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using ThreatIntelAggro.Pages;
 using Xunit;
@@ -148,6 +151,119 @@ public sealed class ArticleGroupingAiReviewTests
         Assert.Equal(15, ArticleGroupingAiSettings.Read(f.Db).Budget);
     }
 
+    [Fact]
+    public async Task Unknown_default_provider_skips_grouping_ai_review_before_any_lookup_or_request()
+    {
+        using var f = new Fixture();
+        InsertSharedCandidatePair(f.Db);
+        ArticleGroupingAiSettings.Save(f.Db, enabled: true, budget: 5);
+        const string crafted = "Evil.Provider";
+        var recording = new RecordingConfigurationSource();
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["OpenAI:ApiKey"] = "fixture-key" })
+            .Add(recording)
+            .Build();
+        var settingsService = new AiModelSettingsService(f.Db, config);
+        settingsService.Save(new AiModelSettings("fixture-model", "high"));
+        f.Db.Execute("UPDATE app_settings SET value=? WHERE key='ai_model_settings'",
+            JsonSerializer.Serialize(new AiModelSettings("fixture-model", "high", Provider: crafted, Revision: 9)));
+        var handler = new ScriptedAiHandler(_ => throw new InvalidOperationException("No request expected."));
+        var logger = new ListLogger<ArticleGroupingAiReviewer>();
+        var reviewer = new ArticleGroupingAiReviewer(f.Db, AiTestWiring.Runner(handler, f.Db, config), logger, settingsService);
+
+        var accepted = await reviewer.ReviewCandidatesAsync(f.Rows(), [], CancellationToken.None);
+
+        Assert.Equal(0, accepted);
+        Assert.Equal(0, handler.Calls);
+        Assert.Contains(logger.Messages, m => m.Contains("group membership review stage", StringComparison.Ordinal));
+        Assert.DoesNotContain(recording.Keys, key => key.Contains(crafted, StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Unconfigured_ai_model_skips_grouping_ai_review_without_provider_calls()
+    {
+        using var f = new Fixture();
+        InsertSharedCandidatePair(f.Db);
+        ArticleGroupingAiSettings.Save(f.Db, enabled: true, budget: 5);
+        IocExclusionSettings.Set(f.Db, "ai_model_settings", JsonSerializer.Serialize(new AiModelSettings()));
+        var config = Config();
+        var settingsService = new AiModelSettingsService(f.Db, config);
+        var handler = new ScriptedAiHandler(_ => throw new InvalidOperationException("No request expected."));
+        var reviewer = new ArticleGroupingAiReviewer(f.Db, AiTestWiring.Runner(handler, f.Db, config), NullLogger<ArticleGroupingAiReviewer>.Instance, settingsService);
+
+        var accepted = await reviewer.ReviewCandidatesAsync(f.Rows(), [], CancellationToken.None);
+
+        Assert.Equal(0, accepted);
+        Assert.Equal(0, handler.Calls);
+    }
+
+    [Fact]
+    public async Task Configured_default_model_is_resolved_and_sent_by_grouping_ai_review()
+    {
+        using var f = new Fixture();
+        var (leftId, rightId) = InsertSharedCandidatePair(f.Db);
+        ArticleGroupingAiSettings.Save(f.Db, enabled: true, budget: 5);
+        var config = Config();
+        var settingsService = new AiModelSettingsService(f.Db, config);
+        settingsService.Save(new AiModelSettings("custom-review-model", "high"));
+        var handler = new ScriptedAiHandler(_ => new
+        {
+            relationship = "same_incident",
+            anchor_label = "Shared cloud backup intrusion",
+            reason = "Both reports describe the same downstream tenant compromise.",
+            citations = new[]
+            {
+                new { article_id = leftId, source_id = "src_article", excerpt = "compromised downstream cloud backup tenants" },
+                new { article_id = rightId, source_id = "src_article", excerpt = "cloud backup tenant breach investigation" }
+            }
+        });
+        var reviewer = new ArticleGroupingAiReviewer(f.Db, AiTestWiring.Runner(handler, f.Db, config), NullLogger<ArticleGroupingAiReviewer>.Instance, settingsService);
+
+        var accepted = await reviewer.ReviewCandidatesAsync(f.Rows(), [], CancellationToken.None);
+
+        Assert.Equal(1, accepted);
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal("custom-review-model", handler.LastModel);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Disable_external_workers_gates_all_outbound_background_workers(bool disabled)
+    {
+        var services = new ServiceCollection();
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ThreatIntelAggro:DisableExternalWorkers"] = disabled ? "true" : "false"
+            })
+            .Build();
+
+        ExternalWorkerRegistration.AddExternalWorkers(services, config);
+
+        var registered = services
+            .Where(d => d.ServiceType == typeof(IHostedService))
+            .Select(d => d.ImplementationType)
+            .ToArray();
+
+        if (disabled)
+        {
+            Assert.Empty(registered);
+        }
+        else
+        {
+            Assert.Equal(
+                [
+                    typeof(ArticleGroupingWorker),
+                    typeof(BriefingScheduler),
+                    typeof(FeedScheduler),
+                    typeof(AnalysisQueue),
+                    typeof(M365EndpointUpdater)
+                ],
+                registered);
+        }
+    }
+
     private static (long LeftId, long RightId) InsertSharedCandidatePair(AppDatabase db, string suffix = "a")
     {
         var sharedReport1 = $"https://vendor.test/reports/incident-{suffix}-primary";
@@ -201,14 +317,34 @@ public sealed class ArticleGroupingAiReviewTests
             Task.FromResult(new BriefingDraft("", "", "", ""));
     }
 
+    private sealed class ListLogger<T> : ILogger<T>
+    {
+        public List<string> Messages { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) => Messages.Add(formatter(state, exception));
+    }
+
+    private sealed class RecordingConfigurationSource : IConfigurationSource
+    {
+        public List<string> Keys { get; } = [];
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => new Provider(Keys);
+        private sealed class Provider(List<string> keys) : ConfigurationProvider
+        {
+            public override bool TryGet(string key, out string? value) { lock (keys) keys.Add(key); value = null; return false; }
+        }
+    }
+
     private sealed class ScriptedAiHandler(Func<JsonElement, object> respond) : HttpMessageHandler
     {
         public int Calls { get; private set; }
+        public string? LastModel { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Calls++;
             var body = await request.Content!.ReadAsStringAsync(cancellationToken);
             using var doc = JsonDocument.Parse(body);
+            LastModel = doc.RootElement.TryGetProperty("model", out var modelEl) ? modelEl.GetString() : null;
             var result = respond(doc.RootElement);
             var text = JsonSerializer.Serialize(result);
             var response = JsonSerializer.Serialize(new { output = new[] { new { type = "message", role = "assistant", content = new[] { new { type = "output_text", text } } } } });

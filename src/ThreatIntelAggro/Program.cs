@@ -57,10 +57,8 @@ builder.Services.AddSingleton<AiProviderRegistry>();
 builder.Services.AddSingleton<AiStageRunner>();
 builder.Services.AddSingleton<AiArticleGroupNameGenerator>();
 builder.Services.AddSingleton<ArticleGroupingAiReviewer>();
-builder.Services.AddHostedService<ArticleGroupingWorker>();
 builder.Services.AddSingleton<IBriefingWriter, AiBriefingWriter>();
 builder.Services.AddScoped<BriefingService>();
-builder.Services.AddHostedService<BriefingScheduler>();
 builder.Services.AddSingleton<BackupManager>();
 builder.Services.AddHostedService<BackupWorker>();
 builder.Services.AddSingleton<SafePublicFetcher>();
@@ -74,12 +72,7 @@ builder.Services.AddHttpClient<AnalysisService>(client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd("ThreatIntelAggro/0.1 (+self-hosted research console)");
 }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) });
 builder.Services.AddHttpClient(nameof(M365EndpointUpdater), client => client.Timeout = TimeSpan.FromSeconds(30));
-if (!builder.Configuration.GetValue<bool>("ThreatIntelAggro:DisableExternalWorkers"))
-{
-    builder.Services.AddHostedService<FeedScheduler>();
-    builder.Services.AddHostedService<AnalysisQueue>();
-    builder.Services.AddHostedService<M365EndpointUpdater>();
-}
+ExternalWorkerRegistration.AddExternalWorkers(builder.Services, builder.Configuration);
 
 var app = builder.Build();
 var db = app.Services.GetRequiredService<AppDatabase>();
@@ -174,4 +167,21 @@ static RateLimitPartition<string> LimitPerClient(HttpContext context, int permit
         Window = TimeSpan.FromMinutes(1),
         QueueLimit = 0
     });
+}
+
+namespace ThreatIntelAggro
+{
+    public static class ExternalWorkerRegistration
+    {
+        /// <summary>Registers background workers that make outbound feed, intelligence, or AI provider requests unless disabled.</summary>
+        public static void AddExternalWorkers(IServiceCollection services, IConfiguration configuration)
+        {
+            if (configuration.GetValue<bool>("ThreatIntelAggro:DisableExternalWorkers")) return;
+            services.AddHostedService<ArticleGroupingWorker>();
+            services.AddHostedService<BriefingScheduler>();
+            services.AddHostedService<FeedScheduler>();
+            services.AddHostedService<AnalysisQueue>();
+            services.AddHostedService<M365EndpointUpdater>();
+        }
+    }
 }

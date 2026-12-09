@@ -128,8 +128,9 @@ public sealed class ArticleGroupingAiReviewer(
         CancellationToken cancellationToken)
     {
         var settings = ArticleGroupingAiSettings.Read(database);
-        var (provider, model) = ReviewModel();
-        if (!settings.Enabled || !runner.Providers.IsConfigured(provider))
+        if (!settings.Enabled)
+            return 0;
+        if (!TryResolveStage(out var provider, out var model) || !runner.Providers.IsConfigured(provider))
             return 0;
 
         var existingPairs = new HashSet<(long Left, long Right)>();
@@ -284,7 +285,7 @@ public sealed class ArticleGroupingAiReviewer(
         });
 
         var result = await runner.RunAsync(
-            new AiStageRequest("group-membership-review", provider, model, "low", instructions, input)
+            new AiStageRequest(AiModelSettings.GroupMembershipReviewStage, provider, model, "low", instructions, input)
             {
                 Schema = schema,
                 SchemaName = "article_group_membership_review",
@@ -324,13 +325,29 @@ public sealed class ArticleGroupingAiReviewer(
         return new ReviewDecision(relationship, anchorLabel, reason, citations, accepted);
     }
 
-    // The review runs on the default provider and model as a pair. Without a saved default model it uses OpenAI.
-    private (string Provider, string Model) ReviewModel()
+    // The review runs on the default provider and model as a pair via ResolveStage. Without a settings service it falls back to OpenAI/DefaultModel.
+    private bool TryResolveStage(out string provider, out string model)
     {
-        var ai = modelSettings?.Read();
-        return ai is null || string.IsNullOrWhiteSpace(ai.Model)
-            ? (AiProviderIds.OpenAI, DefaultModel)
-            : (ai.DefaultProvider, ai.Model.Trim());
+        var ai = modelSettings?.Read() ?? new AiModelSettings(Model: DefaultModel, Effort: "low");
+        if (!ai.IsConfigured)
+        {
+            provider = "";
+            model = "";
+            return false;
+        }
+        try
+        {
+            (provider, model, _) = ai.ResolveStage(AiModelSettings.GroupMembershipReviewStage);
+        }
+        catch (AiSettingsException ex)
+        {
+            log.LogWarning("Optional AI grouping review skipped; {Reason}", ex.Message);
+            provider = "";
+            model = "";
+            return false;
+        }
+        model = model.Trim();
+        return model.Length > 0;
     }
 
     private static bool IsValidCitation(CitationItem citation, IReadOnlyDictionary<string, string> sourceTexts)
