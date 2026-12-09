@@ -59,6 +59,23 @@ public sealed class AiStageRunnerTests
     }
 
     [Fact]
+    public async Task A_poll_that_returns_an_unreadable_body_fails_instead_of_polling_on()
+    {
+        // Given a background response whose poll returns an HTML page with HTTP 200
+        using var fixture = Fixture.Create();
+        var handler = new CapturingHandler(request => request.Method == HttpMethod.Post ? Json(Response("queued"))
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<html><body>Gateway maintenance</body></html>", Encoding.UTF8, "text/html") });
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        // When the runner polls it
+        var error = await Assert.ThrowsAsync<AiProviderException>(() => AiTestWiring.Runner(handler, fixture.Database, Config()).RunAsync(StageRequest(), guard.Token));
+
+        // Then the first unreadable poll fails the stage: asking again would return the same page
+        Assert.Equal("AI provider 'openai' request for stage 'research' failed: the response could not be read.", error.Message);
+        Assert.Single(handler.Requests, x => x.Method == HttpMethod.Get);
+    }
+
+    [Fact]
     public async Task A_poll_404_resubmits_once()
     {
         // Given a stored background response whose poll returns 404
@@ -151,17 +168,44 @@ public sealed class AiStageRunnerTests
     }
 
     [Fact]
-    public async Task A_cancelled_response_keeps_the_existing_error_text()
+    public async Task A_cancelled_response_fails_with_a_message_naming_the_provider_and_stage()
     {
         using var fixture = Fixture.Create();
         var handler = new CapturingHandler(_ => Json(Response("cancelled")));
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => AiTestWiring.Runner(handler, fixture.Database, Config()).RunAsync(StageRequest(), CancellationToken.None));
 
-        const string expected = "OpenAI background response ended with status 'cancelled'.";
+        var expected = $"OpenAI ended stage '{Stage}' with status 'cancelled'.";
         Assert.Equal(expected, error.Message);
         Assert.Equal(expected, fixture.Row()["error"]);
         Assert.Equal("failed", fixture.Row()["status"]);
+    }
+
+    [Fact]
+    public async Task An_unstored_stage_that_reaches_its_fixed_output_cap_says_so_instead_of_reporting_a_bare_status()
+    {
+        // Briefing, group naming and the grouping review run unstored, under their own fixed caps
+        using var fixture = Fixture.Create();
+        var handler = new CapturingHandler(_ => Json(Response("incomplete", incompleteReason: "max_output_tokens")));
+        var request = StageRequest() with { Persistence = null, MaxOutputTokens = 700 };
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => AiTestWiring.Runner(handler, fixture.Database, Config()).RunAsync(request, CancellationToken.None));
+
+        Assert.Single(handler.Requests);
+        Assert.Equal("OpenAI ended this stage before returning complete output because it reached its output cap. This stage's cap is fixed at 700 tokens; lower the reasoning effort, then retry.", error.Message);
+    }
+
+    [Fact]
+    public async Task A_stored_stage_still_at_its_output_cap_after_the_retry_names_the_cap_setting_and_its_limit()
+    {
+        using var fixture = Fixture.Create();
+        var handler = new CapturingHandler(_ => Json(Response("incomplete", incompleteReason: "max_output_tokens")));
+
+        var error = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => AiTestWiring.Runner(handler, fixture.Database, Config()).RunAsync(StageRequest(), CancellationToken.None));
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("OpenAI ended this stage before returning complete output because it reached its output cap. Raise AI:Providers:OpenAI:MaxOutputTokens (up to 64,000) or lower the reasoning effort, then retry.", error.Message);
+        Assert.Equal(error.Message, fixture.Row()["error"]);
     }
 
     [Fact]
@@ -238,7 +282,7 @@ public sealed class AiStageRunnerTests
         db.Execute("INSERT INTO articles(feed_title,title,url,summary,published_utc,first_seen_utc,ai_status,analysis_json) VALUES('F','CVE-2026-11111 Acme Gateway update','https://example.org/a','Acme Gateway update.',?,?,'analyzed','{\"campaigns\":[],\"vulnerabilities\":[],\"references\":[]}')", now, now);
         db.Execute("INSERT INTO articles(feed_title,title,url,summary,published_utc,first_seen_utc,ai_status,analysis_json) VALUES('F','CVE-2026-11111 Acme Gateway mitigation','https://example.org/b','Install the Acme Gateway update.',?,?,'analyzed','{\"campaigns\":[],\"vulnerabilities\":[],\"references\":[]}')", now, now);
         var candidates = grouping.Build(db.Query("SELECT id,title,url,summary,published_utc,first_seen_utc,is_read,feed_title,ai_status,analysis_json,evidence_verified FROM articles WHERE id>1 ORDER BY id"), "topics");
-        await new AiArticleGroupNameGenerator(runner, grouping, NullLogger<AiArticleGroupNameGenerator>.Instance).EnsureNamesAsync(candidates, CancellationToken.None);
+        await new AiArticleGroupNameGenerator(runner, settings, grouping, NullLogger<AiArticleGroupNameGenerator>.Instance).EnsureNamesAsync(candidates, CancellationToken.None);
 
         // Then every request carries store:false and the app's schema, unchanged
         Assert.Equal(analysisRequests + 2, handler.Requests.Count);
@@ -279,7 +323,7 @@ public sealed class AiStageRunnerTests
             var without = await RunAllCallSitesAsync();
             Assert.Empty(without.Authorizations);
             Assert.False(without.AnalysisResult);
-            Assert.Equal("Briefing generation needs an OpenAI credential, or configure a mock provider for local development.", without.BriefingError);
+            Assert.Equal("Briefing generation needs an AI provider credential, or configure a mock provider for local development.", without.BriefingError);
             Assert.Null(without.GeneratedLabel);
             Assert.Equal("Add the OpenAI API key through deployment configuration before loading model IDs.", without.SettingsNotice);
         }
@@ -333,7 +377,7 @@ public sealed class AiStageRunnerTests
         db.Execute("INSERT INTO articles(feed_title,title,url,summary,published_utc,first_seen_utc,ai_status,analysis_json) VALUES('F','CVE-2026-22222 Acme Gateway mitigation','https://example.org/b','Install the Acme Gateway update.',?,?,'analyzed','{\"campaigns\":[],\"vulnerabilities\":[],\"references\":[]}')", now, now);
         var grouping = new ArticleGroupingService(db);
         var candidates = grouping.Build(db.Query("SELECT id,title,url,summary,published_utc,first_seen_utc,is_read,feed_title,ai_status,analysis_json,evidence_verified FROM articles WHERE id>1 ORDER BY id"), "topics");
-        var named = await new AiArticleGroupNameGenerator(runner, grouping, NullLogger<AiArticleGroupNameGenerator>.Instance).EnsureNamesAsync(candidates, CancellationToken.None);
+        var named = await new AiArticleGroupNameGenerator(runner, settings, grouping, NullLogger<AiArticleGroupNameGenerator>.Instance).EnsureNamesAsync(candidates, CancellationToken.None);
 
         current = "models";
         var page = new SettingsModel(db, settings, registry, new BriefingService(db, new NoWriter()));
