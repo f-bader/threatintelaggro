@@ -25,6 +25,7 @@ public sealed record AiModelSettings(
     string GroupingEffort = "")
 {
     public const string GroupNamingStage = "group-naming";
+    public const string GroupMembershipReviewStage = "group-membership-review";
 
     /// <summary>The closed set of provider IDs.</summary>
     public static IReadOnlyList<string> KnownProviders { get; } = [AiProviderIds.OpenAI];
@@ -96,6 +97,7 @@ public sealed record AiModelSettings(
         "article-analysis" => "article analysis",
         "detection-generation" => "detection generation",
         GroupNamingStage => "group naming",
+        GroupMembershipReviewStage => "group membership review",
         "screenshot-extraction" => "screenshot extraction",
         "article-search-citations" => "article search citations",
         "briefing-generation" => "briefing",
