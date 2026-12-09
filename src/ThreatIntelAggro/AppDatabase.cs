@@ -125,6 +125,26 @@ public sealed class AppDatabase : IDisposable
                     updated_utc TEXT NOT NULL,PRIMARY KEY(article_id,ioc_type,ioc_value)
                 );
                 CREATE TABLE IF NOT EXISTS ioc_approvals (article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,ioc_type TEXT NOT NULL,ioc_value TEXT NOT NULL,approved_utc TEXT NOT NULL,PRIMARY KEY(article_id,ioc_type,ioc_value));
+                CREATE TABLE IF NOT EXISTS cve_enrichment (
+                    cve_id TEXT PRIMARY KEY,
+                    in_kev INTEGER NOT NULL DEFAULT 0,
+                    kev_date_added TEXT,
+                    kev_due_date TEXT,
+                    kev_ransomware TEXT,
+                    kev_vendor TEXT,
+                    kev_product TEXT,
+                    kev_name TEXT,
+                    epss_score REAL,
+                    epss_percentile REAL,
+                    epss_date TEXT,
+                    epss_refreshed_utc TEXT,
+                    cvss_score REAL,
+                    cvss_severity TEXT,
+                    cvss_version TEXT,
+                    nvd_refreshed_utc TEXT,
+                    updated_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_cve_enrichment_kev ON cve_enrichment(in_kev);
                 CREATE INDEX IF NOT EXISTS ix_detections_created ON detections(created_utc DESC);
                 """);
             // Upgrade databases created by earlier local builds.

@@ -72,6 +72,11 @@ builder.Services.AddHttpClient<AnalysisService>(client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd("ThreatIntelAggro/0.1 (+self-hosted research console)");
 }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) });
 builder.Services.AddHttpClient(nameof(M365EndpointUpdater), client => client.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddHttpClient(nameof(VulnerabilityEnrichmentUpdater), client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(30);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("ThreatIntelAggro/0.1 (+self-hosted research console)");
+});
 ExternalWorkerRegistration.AddExternalWorkers(builder.Services, builder.Configuration);
 
 var app = builder.Build();
@@ -182,6 +187,7 @@ namespace ThreatIntelAggro
             services.AddHostedService<FeedScheduler>();
             services.AddHostedService<AnalysisQueue>();
             services.AddHostedService<M365EndpointUpdater>();
+            services.AddHostedService<VulnerabilityEnrichmentUpdater>();
         }
     }
 }

@@ -461,6 +461,21 @@
                     }
                   </div>
                   <div class="insight-ranked-meta">
+                    @if (item.Enrichment is { } cveEnrichment)
+                    {
+                      @if (cveEnrichment.InKev)
+                      {
+                        <span class="vuln-pill @(cveEnrichment.KnownRansomware ? "vuln-ransomware" : "vuln-kev")" title="@cveEnrichment.SummaryTooltip()">@(cveEnrichment.KnownRansomware ? "KEV · RANSOMWARE" : "KEV")</span>
+                      }
+                      @if (cveEnrichment.EpssPercentText is { } epssText)
+                      {
+                        <span class="vuln-pill @(cveEnrichment.EpssScore >= 0.5 ? "vuln-epss-high" : "vuln-epss")" title="@cveEnrichment.SummaryTooltip()">EPSS @epssText</span>
+                      }
+                      @if (cveEnrichment.CvssText is { } cvssText)
+                      {
+                        <span class="vuln-pill vuln-cvss" title="@cveEnrichment.SummaryTooltip()">@cvssText</span>
+                      }
+                    }
                     @if (item.CriticalCount > 0)
                     {
                       <span class="insight-critical-pill">@item.CriticalCount CRITICAL</span>

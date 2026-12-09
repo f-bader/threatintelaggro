@@ -428,7 +428,10 @@ public sealed partial class InsightsModel(AppDatabase database) : PageModel
         DistinctCampaignCount = campaignAggregates.Count;
         DistinctCountryCount = countryAggregates.Count;
 
-        TopCves = TopObjectsFrom(cveAggregates, 8);
+        var cveEnrichments = VulnerabilityEnrichmentStore.ReadAllEnriched(database);
+        TopCves = TopObjectsFrom(cveAggregates, 8)
+            .Select(item => cveEnrichments.TryGetValue(item.Name, out var enrichment) ? item with { Enrichment = enrichment } : item)
+            .ToArray();
         TopMalware = TopObjectsFrom(malwareAggregates, 8);
         TopCampaigns = TopObjectsFrom(campaignAggregates, 8);
         TopCountries = TopObjectsFrom(countryAggregates, 8);
@@ -879,7 +882,7 @@ public sealed record CoMentionRow(InsightEntity Entity, IReadOnlyList<CoMentionC
 
 public sealed record FollowedEntityHit(string Name, string Kind, string CategoryKey, int ArticleCount, int CriticalCount, string EntityKey);
 public sealed record MitreTechniqueInsight(string Id, string Name, string RawFilterValue, int ArticleCount, int CriticalCount, int DetectionCount);
-public sealed record ThreatObjectInsight(string Name, string? Subtitle, string RawFilterValue, int ArticleCount, int CriticalCount);
+public sealed record ThreatObjectInsight(string Name, string? Subtitle, string RawFilterValue, int ArticleCount, int CriticalCount, CveEnrichmentRecord? Enrichment = null);
 public sealed record BipartiteCell(InsightEntity ColumnEntity, int ArticleCount, string? Href);
 public sealed record BipartiteRow(InsightEntity RowEntity, IReadOnlyList<BipartiteCell> Cells);
 public sealed record BipartiteMatrix(

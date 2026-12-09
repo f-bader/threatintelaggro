@@ -9,7 +9,8 @@ using System.Text.RegularExpressions;
 
 namespace ThreatIntelAggro;
 
-public sealed record BriefingArticle(long Id, string Title, string Url, string PublishedUtc, string Summary, string ExecutiveSummary, string VendorMatches, string IndustryMatches, string ProductMatches, string IocSummary, string[] VendorMatchReasons, string[] IndustryMatchReasons, string[] ProductMatchReasons);
+public sealed record BriefingVulnerability(string CveId, bool InKev, bool KnownRansomware, double? EpssScore, double? CvssScore);
+public sealed record BriefingArticle(long Id, string Title, string Url, string PublishedUtc, string Summary, string ExecutiveSummary, string VendorMatches, string IndustryMatches, string ProductMatches, string IocSummary, string[] VendorMatchReasons, string[] IndustryMatchReasons, string[] ProductMatchReasons, string VulnerabilitySummary = "", BriefingVulnerability[]? Vulnerabilities = null);
 public sealed record BriefingDetection(string Title, string Description, string Severity, string ArticleTitle);
 public sealed record BriefingIoc(string Type, string Value, string Role);
 public sealed record BriefingDraft(string Title, string ExecutiveSummary, string DetectionSummary, string IocSummary);
@@ -17,6 +18,12 @@ public sealed record BriefingDraft(string Title, string ExecutiveSummary, string
 public static class BriefingView
 {
     public static string ProductMatches(JsonElement article) => article.TryGetProperty("ProductMatches", out var values) ? values.GetString() ?? "" : "";
+    public static BriefingVulnerability[] Vulnerabilities(JsonElement article)
+    {
+        if (!article.TryGetProperty("Vulnerabilities", out var values) || values.ValueKind != JsonValueKind.Array) return [];
+        try { return JsonSerializer.Deserialize<BriefingVulnerability[]>(values.GetRawText()) ?? []; }
+        catch (JsonException) { return []; }
+    }
     public static string MatchReasons(JsonElement article)
     {
         var reasons = new List<string>();
@@ -264,6 +271,7 @@ public sealed class BriefingService(AppDatabase database, IBriefingWriter writer
         if (database.ScalarInt("SELECT COUNT(*) FROM briefings WHERE window_start_utc=? AND window_end_utc=?", start.ToString("O"), end.ToString("O")) > 0) return 0;
         var follows = Followed.Where(x => x["is_enabled"] == "1").ToArray(); if (follows.Length == 0) return 0;
         var rows = database.Query("SELECT id,title,url,COALESCE(published_utc,first_seen_utc) AS article_date,summary,analysis_json FROM articles WHERE ai_status='analyzed' AND evidence_verified=1 AND analysis_json IS NOT NULL AND COALESCE(published_utc,first_seen_utc)>=? AND COALESCE(published_utc,first_seen_utc)<? ORDER BY COALESCE(published_utc,first_seen_utc)", start.ToString("O"), end.ToString("O"));
+        var cveEnrichments = VulnerabilityEnrichmentStore.ReadAllEnriched(database);
         var articles = new List<BriefingArticle>(); var iocs = new List<BriefingIoc>(); var applicableAnalyses = new List<JsonElement>();
         foreach (var row in rows)
         {
@@ -280,7 +288,10 @@ public sealed class BriefingService(AppDatabase database, IBriefingWriter writer
                 var overview = doc.RootElement.GetProperty("summary").GetProperty("overview").GetString() ?? row["summary"] ?? "";
                 var iocGroups = doc.RootElement.GetProperty("iocs").EnumerateArray().Select(i => (Type: i.TryGetProperty("type", out var t) ? t.GetString() ?? "indicator" : "indicator", Role: i.TryGetProperty("role", out var r) ? r.GetString() ?? "unclassified" : "unclassified")).GroupBy(x => (x.Type, x.Role)).OrderBy(x => x.Key.Type).Select(x => $"{x.Count()} {x.Key.Role} {x.Key.Type}").ToArray();
                 var iocSummary = iocGroups.Length == 0 ? "" : string.Join(", ", iocGroups);
-                articles.Add(new BriefingArticle(long.Parse(row["id"]!), row["title"]!, row["url"]!, row["article_date"]!, row["summary"] ?? "", overview, string.Join(", ", vendorMatches.Select(x => x.Name)), string.Join(", ", industryMatches.Select(x => x.Name)), string.Join(", ", productMatches.Select(x => x.Name)), iocSummary, vendorMatches.Select(x => x.Reason).ToArray(), industryMatches.Select(x => x.Reason).ToArray(), productMatches.Select(x => x.Reason).ToArray()));
+                var vulnSummary = VulnerabilityEnrichmentStore.SummarizeArticle(row["analysis_json"], cveEnrichments);
+                var vulnText = FormatVulnerabilities(vulnSummary);
+                var vulnItems = vulnSummary.Cves.Select(c => new BriefingVulnerability(c.CveId, c.InKev, c.KnownRansomware, c.EpssScore, c.CvssScore)).ToArray();
+                articles.Add(new BriefingArticle(long.Parse(row["id"]!), row["title"]!, row["url"]!, row["article_date"]!, row["summary"] ?? "", overview, string.Join(", ", vendorMatches.Select(x => x.Name)), string.Join(", ", industryMatches.Select(x => x.Name)), string.Join(", ", productMatches.Select(x => x.Name)), iocSummary, vendorMatches.Select(x => x.Reason).ToArray(), industryMatches.Select(x => x.Reason).ToArray(), productMatches.Select(x => x.Reason).ToArray(), vulnText, vulnItems));
             }
         }
         if (articles.Count == 0) return 0;
@@ -309,6 +320,15 @@ public sealed class BriefingService(AppDatabase database, IBriefingWriter writer
         database.Execute("INSERT OR IGNORE INTO briefings(window_start_utc,window_end_utc,created_utc,title,executive_summary,detection_summary,ioc_summary,article_ids_json,article_snapshot_json,markdown,detections_snapshot_json,iocs_snapshot_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", start.ToString("O"), end.ToString("O"), DateTimeOffset.UtcNow.ToString("O"), draft.Title, draft.ExecutiveSummary, draft.DetectionSummary, draft.IocSummary, JsonSerializer.Serialize(ids), snapshot, markdown, JsonSerializer.Serialize(detectionSnapshot), JsonSerializer.Serialize(iocSnapshot));
         return articles.Count;
     }
+    private static string FormatVulnerabilities(ArticleVulnerabilitySummary summary) =>
+        summary.Cves.Count == 0
+            ? ""
+            : string.Join("; ", summary.Cves.Select(c =>
+            {
+                var detail = c.SummaryTooltip();
+                return detail is null ? c.CveId : $"{c.CveId} ({detail})";
+            }));
+
     private static string[] ReadNames(JsonElement root, string key) => root.GetProperty(key).EnumerateArray().Select(x => x.TryGetProperty("name", out var n) ? n.GetString() : null).Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     private static (string Name, string Reason)[] MatchDetails(IEnumerable<Dictionary<string, string?>> follows, string kind, IEnumerable<string> candidates)
     {
@@ -431,6 +451,7 @@ public static class BriefingExport
             if (!string.IsNullOrEmpty(article.VendorMatches)) text.Append(" · Vendors: ").Append(MarkdownText(article.VendorMatches));
             if (!string.IsNullOrEmpty(article.IndustryMatches)) text.Append(" · Industries: ").Append(MarkdownText(article.IndustryMatches));
             if (!string.IsNullOrEmpty(article.ProductMatches)) text.Append(" · Products: ").Append(MarkdownText(article.ProductMatches));
+            if (!string.IsNullOrEmpty(article.VulnerabilitySummary)) text.Append(" · CVEs: ").Append(MarkdownText(article.VulnerabilitySummary));
             text.Append('\n');
         }
         text.Append("\n## Detection summary\n\n");

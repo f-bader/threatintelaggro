@@ -14,6 +14,17 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
     public IReadOnlyList<Dictionary<string, string?>> Items { get; private set; } = [];
     public IReadOnlyDictionary<long, IReadOnlyList<DetectionOverlap>> Overlaps { get; private set; } = new Dictionary<long, IReadOnlyList<DetectionOverlap>>();
     public IReadOnlyDictionary<string, IReadOnlyList<FamilyMember>> Families { get; private set; } = new Dictionary<string, IReadOnlyList<FamilyMember>>();
+    private IReadOnlyDictionary<string, CveEnrichmentRecord>? _cveEnrichments;
+    private readonly Dictionary<string, ArticleVulnerabilitySummary> _vulnSummaryCache = new(StringComparer.Ordinal);
+    public ArticleVulnerabilitySummary VulnerabilitySummary(string? analysisJson)
+    {
+        if (string.IsNullOrWhiteSpace(analysisJson)) return ArticleVulnerabilitySummary.Empty;
+        if (_vulnSummaryCache.TryGetValue(analysisJson, out var cached)) return cached;
+        _cveEnrichments ??= VulnerabilityEnrichmentStore.ReadAllEnriched(database);
+        var summary = VulnerabilityEnrichmentStore.SummarizeArticle(analysisJson, _cveEnrichments);
+        _vulnSummaryCache[analysisJson] = summary;
+        return summary;
+    }
     public string? StatusMessage { get; private set; }
     [BindProperty(SupportsGet = true)] public string State { get; set; } = "active";
     [BindProperty(SupportsGet = true)] public long? ArticleId { get; set; }
@@ -143,10 +154,11 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
             var term = $"%{EscapeLike(Search)}%";
             args.Add(term); args.Add(term); args.Add(term); args.Add(term); args.Add(term); args.Add(term);
         }
-        Items = database.Query($"SELECT d.*,a.title AS article_title,a.url AS article_url FROM detections d JOIN articles a ON a.id=d.article_id WHERE {string.Join(" AND ", clauses)} ORDER BY d.created_utc DESC", args.ToArray());
+        _cveEnrichments = VulnerabilityEnrichmentStore.ReadAllEnriched(database);
+        Items = database.Query($"SELECT d.*,a.title AS article_title,a.url AS article_url,a.analysis_json AS article_analysis_json FROM detections d JOIN articles a ON a.id=d.article_id WHERE {string.Join(" AND ", clauses)} ORDER BY d.created_utc DESC", args.ToArray());
         var allVisible = ArticleId is not > 0 && Severity is null && ReviewStatus is null && ValidationState is null && Search is null
             ? Items
-            : database.Query("SELECT d.*,a.title AS article_title,a.url AS article_url FROM detections d JOIN articles a ON a.id=d.article_id WHERE d.archived=? ORDER BY d.created_utc DESC", State == "archived" ? 1 : 0);
+            : database.Query("SELECT d.*,a.title AS article_title,a.url AS article_url,a.analysis_json AS article_analysis_json FROM detections d JOIN articles a ON a.id=d.article_id WHERE d.archived=? ORDER BY d.created_utc DESC", State == "archived" ? 1 : 0);
         Overlaps = State == "archived" ? new Dictionary<long, IReadOnlyList<DetectionOverlap>>() : DetectionOverlapMatcher.FindForQueue(Items, allVisible);
         Families = allVisible.Where(x => !string.IsNullOrEmpty(x["family_id"]))
             .GroupBy(x => x["family_id"]!, StringComparer.Ordinal)
