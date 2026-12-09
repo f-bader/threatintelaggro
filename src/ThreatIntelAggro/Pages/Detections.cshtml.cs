@@ -139,9 +139,9 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
         if (ValidationState is not null) { clauses.Add("LOWER(d.validation_state)=?"); args.Add(ValidationState); }
         if (Search is not null)
         {
-            clauses.Add("(d.alert_title LIKE ? ESCAPE '\\' OR d.description LIKE ? ESCAPE '\\' OR d.kql LIKE ? ESCAPE '\\' OR a.title LIKE ? ESCAPE '\\')");
+            clauses.Add("(d.alert_title LIKE ? ESCAPE '\\' OR d.description LIKE ? ESCAPE '\\' OR d.kql LIKE ? ESCAPE '\\' OR d.mitre_json LIKE ? ESCAPE '\\' OR d.xdr_techniques_json LIKE ? ESCAPE '\\' OR a.title LIKE ? ESCAPE '\\')");
             var term = $"%{EscapeLike(Search)}%";
-            args.Add(term); args.Add(term); args.Add(term); args.Add(term);
+            args.Add(term); args.Add(term); args.Add(term); args.Add(term); args.Add(term); args.Add(term);
         }
         Items = database.Query($"SELECT d.*,a.title AS article_title,a.url AS article_url FROM detections d JOIN articles a ON a.id=d.article_id WHERE {string.Join(" AND ", clauses)} ORDER BY d.created_utc DESC", args.ToArray());
         var allVisible = ArticleId is not > 0 && Severity is null && ReviewStatus is null && ValidationState is null && Search is null
