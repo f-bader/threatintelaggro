@@ -32,6 +32,14 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     public bool ExcludeM365 { get; private set; }
     public string M365RefreshedUtc { get; private set; } = "";
     public string M365RefreshError { get; private set; } = "";
+    public bool VulnEnrichmentEnabled { get; private set; } = true;
+    public string VulnKevRefreshedUtc { get; private set; } = "";
+    public string VulnKevCount { get; private set; } = "";
+    public string VulnKevError { get; private set; } = "";
+    public string VulnEpssRefreshedUtc { get; private set; } = "";
+    public string VulnEpssError { get; private set; } = "";
+    public string VulnNvdRefreshedUtc { get; private set; } = "";
+    public string VulnNvdError { get; private set; } = "";
     public IocExpiryDays ExpiryDays { get; private set; } = ExpirySettings.ReadDefaults();
     public bool ApiKeyActive { get; private set; }
     public string ApiKeyLastRotatedUtc { get; private set; } = "";
@@ -385,6 +393,13 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         return RedirectToPage();
     }
 
+    public IActionResult OnPostToggleVulnEnrichment(bool enabled)
+    {
+        IocExclusionSettings.Set(database, "vuln_enrichment_enabled", enabled ? "true" : "false");
+        Notice = enabled ? "Vulnerability prioritization enrichment (CISA KEV, EPSS, NVD CVSS) enabled." : "Vulnerability prioritization enrichment disabled.";
+        return RedirectToPage();
+    }
+
     public IActionResult OnPostSaveDiagnosticsVisibility()
     {
         IocExclusionSettings.Set(database, "diagnostics_visible", DiagnosticsVisibleInput ? "true" : "false");
@@ -528,6 +543,14 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         ExcludeM365 = IocExclusionSettings.Get(database, "exclude_m365_endpoints") == "true";
         M365RefreshedUtc = IocExclusionSettings.Get(database, "m365_endpoints_refreshed_utc");
         M365RefreshError = IocExclusionSettings.Get(database, "m365_endpoints_error");
+        VulnEnrichmentEnabled = VulnerabilityEnrichmentStore.IsEnabled(database, configuration);
+        VulnKevRefreshedUtc = IocExclusionSettings.Get(database, "vuln_kev_refreshed_utc");
+        VulnKevCount = IocExclusionSettings.Get(database, "vuln_kev_count");
+        VulnKevError = IocExclusionSettings.Get(database, "vuln_kev_error");
+        VulnEpssRefreshedUtc = IocExclusionSettings.Get(database, "vuln_epss_refreshed_utc");
+        VulnEpssError = IocExclusionSettings.Get(database, "vuln_epss_error");
+        VulnNvdRefreshedUtc = IocExclusionSettings.Get(database, "vuln_nvd_refreshed_utc");
+        VulnNvdError = IocExclusionSettings.Get(database, "vuln_nvd_error");
         ExpiryDays = ExpirySettings.Read(database);
         IpExpiryDays = ExpiryDays.Ip;
         DomainExpiryDays = ExpiryDays.Domain;

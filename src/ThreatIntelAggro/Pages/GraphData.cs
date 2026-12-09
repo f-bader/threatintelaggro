@@ -86,6 +86,7 @@ public static class ThreatGraphBuilder
         if (cutoff is not null) { clauses.Add("COALESCE(a.published_utc,a.first_seen_utc)>=?"); args.Add(cutoff); }
 
         var articles = database.Query($"SELECT a.id,a.feed_title,a.title,a.url,a.summary,a.published_utc,a.first_seen_utc,a.analysis_json,a.category FROM articles a WHERE {string.Join(" AND ", clauses)} ORDER BY COALESCE(a.published_utc,a.first_seen_utc) DESC,a.id DESC", args.ToArray());
+        var cveEnrichments = VulnerabilityEnrichmentStore.ReadAllEnriched(database);
         var nodes = new Dictionary<string, ThreatGraphNode>(StringComparer.OrdinalIgnoreCase);
         var edges = new Dictionary<string, ThreatGraphEdge>(StringComparer.OrdinalIgnoreCase);
         var perArticleEntityNodes = new Dictionary<long, HashSet<string>>();
@@ -141,11 +142,22 @@ public static class ThreatGraphBuilder
                         {
                             var entityName = definition.Key == "vendor" ? CanonicalizeVendorName(rawEntityName) : rawEntityName;
                             if (entityName.Length == 0) continue;
+                            var nodeDetail = detail;
+                            if (definition.Key == "vulnerability")
+                            {
+                                var cveMatch = System.Text.RegularExpressions.Regex.Match(entityName, @"CVE-\d{4}-\d{4,7}", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                                if (cveMatch.Success && cveEnrichments.TryGetValue(cveMatch.Value.ToUpperInvariant(), out var enriched))
+                                {
+                                    var enrichmentSummary = enriched.SummaryTooltip();
+                                    if (!string.IsNullOrWhiteSpace(enrichmentSummary))
+                                        nodeDetail = string.IsNullOrWhiteSpace(nodeDetail) ? enrichmentSummary : $"{enrichmentSummary} · {nodeDetail}";
+                                }
+                            }
                             var nodeId = Key(definition.Key, entityName);
                             AddNode(nodes, new ThreatGraphNode
                             {
                                 Id = nodeId, Type = definition.Key, TypeLabel = definition.Label,
-                                Label = entityName, Details = detail
+                                Label = entityName, Details = nodeDetail
                             });
                             AddEdge(edges, articleNodeId, nodeId, $"mentions {definition.Label.ToLowerInvariant()}", "direct", title, url);
                             entityNodeIds.Add(nodeId);

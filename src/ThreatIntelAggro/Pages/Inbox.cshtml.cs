@@ -27,12 +27,23 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
     public string[] MitreMappings { get; private set; } = [];
     public string[] ThreatActors { get; private set; } = [];
     public string[] CategoryOptions => ArticleCategories.PriorityOrder;
-    public int ActiveFilterCount => new[] { Industry, Vendor, Product, Mitre, ThreatActor, Category }.Count(x => !string.IsNullOrWhiteSpace(x)) + (FollowedOnly ? 1 : 0);
+    public int ActiveFilterCount => new[] { Industry, Vendor, Product, Mitre, ThreatActor, Category, MinEpss }.Count(x => !string.IsNullOrWhiteSpace(x)) + (FollowedOnly ? 1 : 0) + (KevOnly ? 1 : 0);
     public bool HasActiveFilters => ActiveFilterCount > 0 || !string.IsNullOrWhiteSpace(Search) || State != "unread" || !string.IsNullOrWhiteSpace(GroupKey);
     public bool DiagnosticsVisible { get; private set; }
     public bool IsTruncated => ResultCount >= 100;
     private IReadOnlyDictionary<long, int>? _detectionCounts;
+    private IReadOnlyDictionary<string, CveEnrichmentRecord>? _cveEnrichments;
+    private readonly Dictionary<string, ArticleVulnerabilitySummary> _vulnSummaryCache = new(StringComparer.Ordinal);
     public string[] VisibleIocs(System.Text.Json.JsonElement root, string? articleId) => IocIndex.IocValues(database, root, articleId);
+    public ArticleVulnerabilitySummary VulnerabilitySummary(string? analysisJson)
+    {
+        if (string.IsNullOrWhiteSpace(analysisJson)) return ArticleVulnerabilitySummary.Empty;
+        if (_vulnSummaryCache.TryGetValue(analysisJson, out var cached)) return cached;
+        _cveEnrichments ??= VulnerabilityEnrichmentStore.ReadAllEnriched(database);
+        var summary = VulnerabilityEnrichmentStore.SummarizeArticle(analysisJson, _cveEnrichments);
+        _vulnSummaryCache[analysisJson] = summary;
+        return summary;
+    }
     public int DetectionCount(string? articleId) => long.TryParse(articleId, out var id)
         ? (_detectionCounts is not null ? _detectionCounts.GetValueOrDefault(id) : database.ScalarInt("SELECT COUNT(*) FROM detections WHERE article_id=?", id))
         : 0;
@@ -44,6 +55,8 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
     [BindProperty(SupportsGet = true)] public string? Product { get; set; }
     [BindProperty(SupportsGet = true)] public string? Mitre { get; set; }
     [BindProperty(SupportsGet = true)] public string? ThreatActor { get; set; }
+    [BindProperty(SupportsGet = true)] public bool KevOnly { get; set; }
+    [BindProperty(SupportsGet = true)] public string? MinEpss { get; set; }
     [BindProperty(SupportsGet = true)] public bool FollowedOnly { get; set; }
     [BindProperty(SupportsGet = true)] public bool FiltersOpen { get; set; }
     [BindProperty(SupportsGet = true)] public string? Category { get; set; }
@@ -62,7 +75,8 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
     public async Task OnGetAsync(CancellationToken cancellationToken = default)
     {
         if (!ArticleCategories.IsValid(Category)) Category = null;
-        Sort = Sort == "priority" ? "priority" : "recent";
+        MinEpss = NormalizeMinEpss(MinEpss);
+        Sort = NormalizeSort(Sort);
         GroupView = string.IsNullOrEmpty(GroupView)
             ? InboxCoverageSettings.ReadDefaultView(database)
             : InboxCoverageSettings.IsValidView(GroupView) ? GroupView : "articles";
@@ -70,6 +84,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         FeedCount = database.ScalarInt("SELECT COUNT(*) FROM feeds WHERE enabled=1");
         TodayCount = database.ScalarInt("SELECT COUNT(*) FROM articles WHERE first_seen_utc >= ?", DateTimeOffset.UtcNow.Date.ToString("O"));
         TotalCount = database.ScalarInt("SELECT COUNT(*) FROM articles");
+        _cveEnrichments = VulnerabilityEnrichmentStore.ReadAllEnriched(database);
         _detectionCounts = database.Query("SELECT article_id, COUNT(*) AS count FROM detections GROUP BY article_id")
             .Where(row => long.TryParse(row.GetValueOrDefault("article_id"), out _))
             .ToDictionary(row => long.Parse(row["article_id"]!), row => int.TryParse(row.GetValueOrDefault("count"), out var count) ? count : 0);
@@ -100,20 +115,26 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
             : "COALESCE(published_utc,first_seen_utc) DESC";
         var select = "SELECT id,title,url,summary,published_utc,first_seen_utc,is_read,feed_title,ai_status,ai_error,analysis_json,source_ledger_json,screenshot_metadata_json,CASE WHEN screenshot_data_url IS NOT NULL THEN '1' ELSE '0' END AS has_screenshot,category,evidence_verified FROM articles";
         var flat = GroupView == "articles" || grouping is null;
-        var needsMappingFilter = FollowedOnly || new[] { Industry, Vendor, Product, Mitre, ThreatActor }.Any(value => !string.IsNullOrWhiteSpace(value));
-        var limit = flat && !needsMappingFilter ? " LIMIT 100" : "";
+        var needsInMemoryFilter = FollowedOnly || KevOnly || !string.IsNullOrWhiteSpace(MinEpss) || Sort == "vuln" || new[] { Industry, Vendor, Product, Mitre, ThreatActor }.Any(value => !string.IsNullOrWhiteSpace(value));
+        var limit = flat && !needsInMemoryFilter ? " LIMIT 100" : "";
         var articles = database.Query($"{select} {where} ORDER BY {ordering},id DESC{limit}", args.ToArray());
-        var matching = articles.Where(MatchesMappings).Where(article => !FollowedOnly || MatchesFollowed(article, follows)).ToArray();
+        var matching = articles
+            .Where(MatchesMappings)
+            .Where(MatchesVulnerabilityFilters)
+            .Where(article => !FollowedOnly || MatchesFollowed(article, follows));
+        if (Sort == "vuln")
+            matching = OrderByVulnerabilityPriority(matching);
+        var matchingArray = matching.ToArray();
         if (flat)
         {
             GroupKey = null;
-            Articles = matching.Take(100).ToArray();
+            Articles = matchingArray.Take(100).ToArray();
             return;
         }
 
         var groupingArticles = database.Query($"{select} ORDER BY {ordering}");
         var candidates = grouping!.ReadStored(groupingArticles, GroupView, ShowIgnoredGroups);
-        var presentation = ArticleGroupingPresentation.BuildInboxDisplay(candidates, matching, GroupKey);
+        var presentation = ArticleGroupingPresentation.BuildInboxDisplay(candidates, matchingArray, GroupKey);
         FocusedGroup = presentation.FocusedGroup;
         if (FocusedGroup is null) GroupKey = null;
         ArticleGroups = presentation.Groups
@@ -134,6 +155,8 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         product = Product,
         mitre = Mitre,
         threatActor = ThreatActor,
+        kevOnly = KevOnly ? true : (bool?)null,
+        minEpss = string.IsNullOrWhiteSpace(MinEpss) ? null : MinEpss,
         followedOnly = FollowedOnly ? true : (bool?)null,
         filtersOpen = FiltersOpen ? true : (bool?)null,
         category = Category,
@@ -224,14 +247,42 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         catch (FormatException) { return NotFound(); }
     }
 
-    public IActionResult OnPostCategory(long id, string? selectedCategory, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? categoryFilter, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null)
+    public IActionResult OnPostCategory(long id, string? selectedCategory, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? categoryFilter, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null)
     {
         if (IsAsyncAction && !ArticleCategories.IsValid(selectedCategory)) return BadRequest("Invalid article category.");
         if (ArticleCategories.IsValid(selectedCategory))
             database.Execute("UPDATE articles SET category=?,category_manual=1 WHERE id=?", ArticleCategories.Normalize(selectedCategory), id);
         if (IsAsyncAction) return new JsonResult(new { success = true });
-        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, filtersOpen, category = categoryFilter, sort = sort == "priority" ? "priority" : "recent", followedOnly, groupView, showIgnoredGroups, groupKey });
+        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category = categoryFilter, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
     }
+
+    private static string NormalizeSort(string? sort) => sort is "priority" or "vuln" ? sort : "recent";
+
+    private static string? NormalizeMinEpss(string? raw) => raw?.Trim() switch
+    {
+        "0.1" or "0.3" or "0.5" or "0.7" or "0.9" => raw.Trim(),
+        _ => null
+    };
+
+    private bool MatchesVulnerabilityFilters(Dictionary<string, string?> article)
+    {
+        if (!KevOnly && string.IsNullOrWhiteSpace(MinEpss)) return true;
+        var summary = VulnerabilitySummary(article.GetValueOrDefault("analysis_json"));
+        if (KevOnly && !summary.HasKev) return false;
+        if (double.TryParse(MinEpss, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var threshold))
+        {
+            if (summary.MaxEpss is not { } maxEpss || maxEpss < threshold) return false;
+        }
+        return true;
+    }
+
+    private IEnumerable<Dictionary<string, string?>> OrderByVulnerabilityPriority(IEnumerable<Dictionary<string, string?>> items) =>
+        items.OrderByDescending(item => VulnerabilitySummary(item.GetValueOrDefault("analysis_json")).HasKev)
+            .ThenByDescending(item => VulnerabilitySummary(item.GetValueOrDefault("analysis_json")).HasKnownRansomware)
+            .ThenByDescending(item => VulnerabilitySummary(item.GetValueOrDefault("analysis_json")).MaxEpss ?? -1d)
+            .ThenByDescending(item => VulnerabilitySummary(item.GetValueOrDefault("analysis_json")).MaxCvss ?? -1d)
+            .ThenByDescending(item => DateTimeOffset.TryParse(item.GetValueOrDefault("published_utc") ?? item.GetValueOrDefault("first_seen_utc"), out var dt) ? dt : DateTimeOffset.MinValue)
+            .ThenByDescending(item => long.TryParse(item.GetValueOrDefault("id"), out var id) ? id : 0);
 
     private bool MatchesMappings(Dictionary<string, string?> article)
     {
@@ -247,35 +298,35 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         catch (System.Text.Json.JsonException) { return false; }
     }
 
-    public IActionResult OnPostRead(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null)
+    public IActionResult OnPostRead(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null)
     {
         database.SetArticleReadState(id, true);
         if (IsAsyncAction) return new JsonResult(new { success = true });
-        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, filtersOpen, category, sort, followedOnly, groupView, showIgnoredGroups, groupKey });
+        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
     }
 
-    public IActionResult OnPostUnread(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null)
+    public IActionResult OnPostUnread(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null)
     {
         database.SetArticleReadState(id, false);
         if (IsAsyncAction) return new JsonResult(new { success = true });
-        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, filtersOpen, category, sort, followedOnly, groupView, showIgnoredGroups, groupKey });
+        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
     }
 
-    public IActionResult OnPostAnalyze(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null)
+    public IActionResult OnPostAnalyze(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null)
     {
         analyzer.QueueAnalysis(id);
         if (IsAsyncAction) return new JsonResult(new { success = true });
-        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, filtersOpen, category, sort, followedOnly, groupView, showIgnoredGroups, groupKey });
+        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
     }
 
-    public IActionResult OnPostReanalyze(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null)
+    public IActionResult OnPostReanalyze(long id, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null)
     {
         analyzer.QueueReanalysis(id);
         if (IsAsyncAction) return new JsonResult(new { success = true });
-        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, filtersOpen, category, sort, followedOnly, groupView, showIgnoredGroups, groupKey });
+        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
     }
 
-    public IActionResult OnPostBulk(string? operation, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null)
+    public IActionResult OnPostBulk(string? operation, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? category, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null)
     {
         var ids = SelectedIds.Distinct().Where(id => id > 0).Take(operation is "read" or "unread" ? int.MaxValue : 100).ToArray();
         var changed = 0;
@@ -308,7 +359,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         };
         if (IsAsyncAction) return new JsonResult(new { success = true, message });
         Notice = message;
-        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, filtersOpen, category, sort = sort == "priority" ? "priority" : "recent", followedOnly, groupView, showIgnoredGroups, groupKey });
+        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
     }
 
     public IActionResult OnPostRenameGroup(string? groupKey, string? label, string? returnUrl)

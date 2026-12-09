@@ -567,8 +567,8 @@ h2 { margin: 3px 0 0; color: #dbe2e9; font: 700 16px var(--sans); letter-spacing
 .advanced-filters { justify-self: stretch; width: 100%; margin-top: 5px; color: #93a0ae; font: 9px var(--mono); }
 .advanced-filters summary { width: fit-content; max-width: 100%; margin-left: auto; cursor: pointer; color: var(--accent); letter-spacing: .7px; overflow-wrap: anywhere; text-align: right; }
 .advanced-filters summary span { padding-left: 7px; color: #697887; }
-.filter-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(130px,1fr)); gap: 8px; padding: 10px; margin-top: 7px; border: 1px solid #2b3742; background: #0c1218; }
-.filter-grid label,.ioc-filters label { display: grid; gap: 5px; color: #8492a0; font: 9px var(--mono); text-transform: uppercase; letter-spacing: .7px; }
+.filter-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(130px,1fr)); align-items: start; gap: 8px; padding: 10px; margin-top: 7px; border: 1px solid #2b3742; background: #0c1218; }
+.filter-grid label,.ioc-filters label { display: grid; align-content: start; gap: 5px; color: #8492a0; font: 9px var(--mono); text-transform: uppercase; letter-spacing: .7px; }
 .followed-only-toggle { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; min-width: 0; padding: 0 8px; border: 1px solid #34444e; background: #0b141a; color: #9aabb8; font: 600 8px/1.35 var(--mono); letter-spacing: .45px; cursor: pointer; }
 .followed-only-toggle input { appearance: none; position: relative; flex: 0 0 28px; width: 28px; height: 16px; margin: 0; border: 1px solid #52616b; border-radius: 10px; background: #202a32; cursor: pointer; transition: background .15s,border-color .15s; }
 .followed-only-toggle input::after { position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: #9ba8b2; content: ""; transition: transform .15s,background .15s; }
@@ -1047,7 +1047,7 @@ h2 { margin: 3px 0 0; color: #dbe2e9; font: 700 16px var(--sans); letter-spacing
 .insight-ranked-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #dce4ec; font: 600 12px/1.3 var(--sans); text-decoration: none; flex: 0 1 auto; }
 .insight-ranked-name:hover { color: var(--accent); text-decoration: underline; }
 .insight-ranked-sub { min-width: 0; flex: 1 1 0; color: #7f8c9a; font: 10px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.insight-ranked-meta { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-left: auto; }
+.insight-ranked-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; flex: 0 1 auto; max-width: 100%; min-width: 0; margin-left: auto; }
 .insight-subtabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-bottom: 1px solid var(--line); background: #0b1016; }
 .insight-subtab-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 0 8px; border: 0; border-right: 1px solid #222d38; background: transparent; color: #96a4b2; font: 600 9px var(--mono); letter-spacing: .7px; cursor: pointer; white-space: nowrap; }
 .insight-subtab-btn:last-child { border-right: 0; }
@@ -1215,3 +1215,23 @@ h2 { margin: 3px 0 0; color: #dbe2e9; font: 700 16px var(--sans); letter-spacing
   .detection-filters label { min-width: calc(50% - 8px); }
   .detection-filters .detection-search { min-width: 100%; }
 }
+
+/* Vulnerability prioritization enrichment (CISA KEV, EPSS, NVD CVSS) */
+.filter-checkbox-control { display: inline-flex; align-items: center; gap: 7px; width: 100%; min-width: 0; height: 31px; padding: 0 8px; border: 1px solid #303a46; background: #0b1016; color: #c2ccd6; font: 10px var(--mono); text-transform: none; letter-spacing: 0; cursor: pointer; }
+.filter-checkbox-control input[type="checkbox"] { width: 14px; height: 14px; flex: 0 0 14px; margin: 0; padding: 0; accent-color: var(--accent); cursor: pointer; }
+.filter-checkbox-control span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vuln-pill { display: inline-flex; align-items: center; min-height: 19px; max-width: 100%; padding: 2px 7px; border: 1px solid #42525e; background: #141d25; color: #c4d0db; font: 600 9px/1.3 var(--mono); letter-spacing: .45px; white-space: normal; overflow-wrap: anywhere; }
+.vuln-pill.vuln-kev,.briefing-articles .vuln-pill.vuln-kev { border-color: #a77d32; background: #2c2212; color: #f4cd7c; }
+.vuln-pill.vuln-ransomware,.briefing-articles .vuln-pill.vuln-ransomware { border-color: #a6545b; background: #301b21; color: #ffabb0; }
+.vuln-pill.vuln-epss,.briefing-articles .vuln-pill.vuln-epss { border-color: #365c69; background: #102027; color: #9ad8e2; }
+.vuln-pill.vuln-epss-high,.briefing-articles .vuln-pill.vuln-epss-high { border-color: #8c7036; background: #261f12; color: #ebd08c; }
+.vuln-pill.vuln-cvss,.briefing-articles .vuln-pill.vuln-cvss { border-color: #42525e; background: #141d25; color: #c4d0db; }
+.vuln-inline-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 2px; min-width: 0; max-width: 100%; }
+@media (max-width: 650px) {
+  .insight-ranked-meta { margin-left: 0; }
+}
+.vuln-detail-list { display: grid; gap: 6px; }
+.vuln-detail-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; }
+.vuln-cve-id { color: #dce4ec; font: 600 10px var(--mono); }
+.vuln-due-note { color: #8492a0; font: 9px var(--mono); }
+.vuln-enrichment-panel { margin-top: 0; }

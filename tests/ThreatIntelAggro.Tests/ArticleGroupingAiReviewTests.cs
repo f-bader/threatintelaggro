@@ -258,7 +258,8 @@ public sealed class ArticleGroupingAiReviewTests
                     typeof(BriefingScheduler),
                     typeof(FeedScheduler),
                     typeof(AnalysisQueue),
-                    typeof(M365EndpointUpdater)
+                    typeof(M365EndpointUpdater),
+                    typeof(VulnerabilityEnrichmentUpdater)
                 ],
                 registered);
         }
