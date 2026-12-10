@@ -15,6 +15,7 @@ Built with ASP.NET Core Razor Pages and SQLite. Runs in a Docker container with 
 - IOC review, classification, approval, exclusions, expiry, CSV export, and a bearer-key API.
 - Defender XDR and Sentinel detection drafts with KQL validation and JSON, KQL, and XDRConverter YAML downloads.
 - Daily briefings with Markdown and PDF downloads, plus a private RSS feed.
+- Outbound notifications for `Time-Critical Threat` articles, followed entity matches, and daily briefings via generic webhooks, Microsoft Teams, Slack, Discord, and SMTP email.
 - Graph and insights views, automatic backups, and optional feed fetching through a Tailscale exit node.
 
 ## Authentication warning

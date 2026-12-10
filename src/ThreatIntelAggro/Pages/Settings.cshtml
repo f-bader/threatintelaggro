@@ -74,6 +74,126 @@
   </div>
 </div>
 </section>
+<section id="notifications-settings" class="panel notifications-settings-panel">
+  <div class="panel-head">
+    <div>
+      <div class="eyebrow">PROACTIVE ALERTING</div>
+      <h2>Outbound notifications <span class="count-chip">@Model.NotificationChannels.Count</span></h2>
+    </div>
+    <span class="api-key-status @(!Model.NotificationsGloballyEnabled ? "is-missing" : Model.ActiveNotificationChannelCount > 0 ? "is-active" : "is-missing")">
+      @(!Model.NotificationsGloballyEnabled ? "GLOBALLY DISABLED" : Model.ActiveNotificationChannelCount > 0 ? $"{Model.ActiveNotificationChannelCount} ACTIVE" : Model.NotificationChannels.Count > 0 ? "PAUSED" : "NOT CONFIGURED")
+    </span>
+  </div>
+  <p class="form-footnote">Webhook URLs, custom headers, and SMTP credentials come from deployment configuration only and are masked below. Configure channels under <code>Notifications:Channels</code> (<code>webhook</code>, <code>teams</code>, <code>slack</code>, <code>discord</code>, or <code>smtp</code>).</p>
+  @if (Model.NotificationChannels.Count == 0)
+  {
+    <p class="form-footnote notification-empty-note">No outbound notification channels configured. Add channel definitions via environment variables or appsettings to alert on <code>time_critical</code> articles, followed entity matches, and completed daily briefings.</p>
+  }
+  else
+  {
+    <div class="notification-channel-list" aria-label="Configured outbound notification channels">
+      @foreach (var channel in Model.NotificationChannels)
+      {
+        var statusClass = channel.IsActive ? "is-active" : "is-missing";
+        var statusText = !channel.IsValid ? "INVALID CONFIG" : !channel.ConfigEnabled ? "DISABLED IN CONFIG" : channel.IsActive ? "ACTIVE" : "PAUSED";
+        <article class="notification-channel-card" data-channel-id="@channel.Id">
+          <div class="notification-channel-head">
+            <div class="notification-channel-title">
+              <span class="follow-kind">@channel.Transport.ToUpperInvariant()</span>
+              <strong>@channel.Name</strong>
+              <code class="notification-channel-target">@channel.MaskedDestination</code>
+            </div>
+            <span class="api-key-status @statusClass">@statusText</span>
+          </div>
+          @if (!string.IsNullOrWhiteSpace(channel.ValidationError))
+          {
+            <p class="m365-error notification-channel-error">@channel.ValidationError</p>
+          }
+          @if (channel.IsValid && channel.ConfigEnabled)
+          {
+            <div class="notification-channel-controls">
+              <form method="post" asp-page-handler="SaveNotificationChannel" asp-fragment="notifications-settings" id="notify-save-@channel.Id" class="notification-channel-form">
+                <input type="hidden" name="channelId" value="@channel.Id"/>
+                <div class="notification-trigger-grid">
+                  <label class="notification-check"><input type="checkbox" name="enabled" value="true" checked="@channel.EffectiveEnabled"/><span>Channel active</span></label>
+                  <label class="notification-check"><input type="checkbox" name="triggers" value="@NotificationTriggers.TimeCritical" checked="@channel.EffectiveTriggers.Contains(NotificationTriggers.TimeCritical)"/><span>Time-critical articles</span></label>
+                  <label class="notification-check"><input type="checkbox" name="triggers" value="@NotificationTriggers.FollowedMatch" checked="@channel.EffectiveTriggers.Contains(NotificationTriggers.FollowedMatch)"/><span>Followed entities</span></label>
+                  <label class="notification-check"><input type="checkbox" name="triggers" value="@NotificationTriggers.Briefing" checked="@channel.EffectiveTriggers.Contains(NotificationTriggers.Briefing)"/><span>Daily briefings</span></label>
+                </div>
+              </form>
+              <div class="notification-channel-actions">
+                <button class="small-action" type="submit" form="notify-save-@channel.Id">SAVE ROUTING</button>
+                <form method="post" asp-page-handler="TestNotification" asp-fragment="notifications-settings">
+                  <input type="hidden" name="channelId" value="@channel.Id"/>
+                  <button class="small-action" type="submit">SEND TEST NOTIFICATION</button>
+                </form>
+              </div>
+            </div>
+          }
+          <div class="notification-channel-meta">
+            @if (channel.LastDelivery is { } last)
+            {
+              var deliveryClass = last.Status == "sent" ? "is-sent" : last.Status == "failed" ? "is-failed" : "is-pending";
+              <span class="notification-delivery-badge @deliveryClass">@last.Status.ToUpperInvariant()</span>
+              <span>@last.TargetType@(last.TargetId > 0 ? $" #{last.TargetId}" : "")</span>
+              @if (DateTimeOffset.TryParse(last.UpdatedUtc, out var updated))
+              {
+                <time>@updated.ToLocalTime().ToString("dd MMM yyyy · HH:mm")</time>
+              }
+              @if (!string.IsNullOrWhiteSpace(last.LastError))
+              {
+                <span class="notification-delivery-error">@last.LastError</span>
+              }
+            }
+            else
+            {
+              <span>No deliveries recorded yet.</span>
+            }
+          </div>
+        </article>
+      }
+    </div>
+  }
+  @if (Model.RecentNotificationDeliveries.Count > 0)
+  {
+    <details class="notification-delivery-log">
+      <summary>RECENT DELIVERY LOG · @Model.RecentNotificationDeliveries.Count</summary>
+      <div class="notification-delivery-items">
+        @foreach (var entry in Model.RecentNotificationDeliveries)
+        {
+          var entryClass = entry.Status == "sent" ? "is-sent" : entry.Status == "failed" ? "is-failed" : "is-pending";
+          <div class="notification-delivery-row">
+            <div class="notification-delivery-row-main">
+              <span class="notification-delivery-badge @entryClass">@entry.Status.ToUpperInvariant()</span>
+              <strong>@(string.IsNullOrWhiteSpace(entry.ChannelName) ? entry.ChannelId : entry.ChannelName)</strong>
+              <span class="follow-kind">@entry.Transport.ToUpperInvariant()</span>
+              <span>@entry.TargetType@(entry.TargetId > 0 ? $" #{entry.TargetId}" : "")</span>
+              @if (DateTimeOffset.TryParse(entry.UpdatedUtc, out var ts))
+              {
+                <time>@ts.ToLocalTime().ToString("dd MMM HH:mm:ss")</time>
+              }
+              @if (!string.IsNullOrWhiteSpace(entry.PayloadSummary))
+              {
+                <span class="notification-delivery-summary">@entry.PayloadSummary</span>
+              }
+              @if (!string.IsNullOrWhiteSpace(entry.LastError))
+              {
+                <span class="notification-delivery-error">@entry.LastError</span>
+              }
+            </div>
+            @if (entry.Status == "failed")
+            {
+              <form method="post" asp-page-handler="RetryNotificationDelivery" asp-fragment="notifications-settings">
+                <input type="hidden" name="deliveryId" value="@entry.Id"/>
+                <button class="small-action" type="submit">RETRY</button>
+              </form>
+            }
+          </div>
+        }
+      </div>
+    </details>
+  }
+</section>
 <section id="ai-settings" class="panel ai-settings-panel"><div class="panel-head"><div><div class="eyebrow">ANALYSIS ENGINE</div><h2>AI model and reasoning</h2></div><span class="api-key-status @(Model.AiProvidersReady ? "is-active" : "is-missing")">@(Model.AiProvidersReady ? "CONFIGURED" : Model.CurrentAiSettings.IsConfigured ? "PROVIDER MISSING" : "SETUP REQUIRED")</span></div>
 <p class="form-footnote ai-settings-status">Provider credentials and endpoints come from deployment configuration only. Model capability is checked when a request runs. Provider errors are shown on the affected article. Effort can affect response time and token use.</p>
 <ul class="ai-provider-list" aria-label="AI providers">@foreach (var provider in Model.ProviderStatuses) { <li><span class="api-key-status @(provider.Configured ? "is-active" : "is-missing")">@(provider.Configured ? "CONFIGURED" : "MISSING")</span><span><strong>@provider.DisplayName</strong><small>@provider.RetentionNote</small></span></li> }</ul>

@@ -62,6 +62,8 @@ builder.Services.AddScoped<BriefingService>();
 builder.Services.AddSingleton<BackupManager>();
 builder.Services.AddHostedService<BackupWorker>();
 builder.Services.AddSingleton<SafePublicFetcher>();
+builder.Services.AddSingleton<NotificationSettingsService>();
+builder.Services.AddSingleton<NotificationService>();
 builder.Services.AddSingleton<HomeFeedRoute>();
 builder.Services.AddHttpClient<GitHubAdvisoryReader>(client => client.Timeout = TimeSpan.FromSeconds(30))
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) });
@@ -188,6 +190,7 @@ namespace ThreatIntelAggro
             services.AddHostedService<AnalysisQueue>();
             services.AddHostedService<M365EndpointUpdater>();
             services.AddHostedService<VulnerabilityEnrichmentUpdater>();
+            services.AddHostedService<NotificationWorker>();
         }
     }
 }
