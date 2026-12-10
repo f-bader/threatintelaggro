@@ -49,8 +49,12 @@ builder.Services.AddSingleton<ArticleFacetCache>();
 builder.Services.AddSingleton<ManualJobs>();
 builder.Services.AddHostedService(services => services.GetRequiredService<ManualJobs>());
 builder.Services.AddSingleton<AiModelSettingsService>();
+builder.Services.AddSingleton<TlpPolicyService>();
 builder.Services.AddSingleton<ArticleGroupingService>();
 builder.Services.AddHttpClient(AiProviderRegistry.OpenAIHttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) })
+    .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
+builder.Services.AddHttpClient(AiProviderRegistry.LocalHttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) })
     .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
 builder.Services.AddSingleton<AiProviderRegistry>();
@@ -148,7 +152,7 @@ app.MapGet("/internal/manual-jobs/{key}", (string key, ManualJobs jobs, HttpResp
     return jobs.Status(key) is { } status ? Results.Json(status) : Results.NotFound();
 });
 app.MapGet("/internal/articles/status", (AppDatabase database) => Results.Json(database.Query("SELECT id,ai_status AS status,ai_error AS error FROM articles ORDER BY id DESC LIMIT 200").Select(x => new { id = x["id"], status = x["status"], error = x["error"] })));
-app.MapGet("/api/iocs", (HttpRequest request, AppDatabase database) =>
+app.MapGet("/api/iocs", (HttpRequest request, AppDatabase database, TlpPolicyService tlpPolicyService) =>
 {
     var daysText = request.Query["days"].FirstOrDefault() ?? request.Query["n"].FirstOrDefault();
     var days = int.TryParse(daysText, out var parsedDays) ? Math.Clamp(parsedDays, 1, 3650) : 7;
@@ -157,9 +161,13 @@ app.MapGet("/api/iocs", (HttpRequest request, AppDatabase database) =>
     var type = request.Query["type"].FirstOrDefault();
     var search = request.Query["search"].FirstOrDefault();
     var classification = request.Query["classification"].FirstOrDefault();
+    var tlpParam = request.Query["tlp"].FirstOrDefault();
+    var tlpFilter = TlpLevels.IsValid(tlpParam) ? TlpLevels.Normalize(tlpParam) : null;
     var includeUnapproved = bool.TryParse(request.Query["includeUnapproved"].FirstOrDefault(), out var include) && include;
-    var items = IocIndex.Read(database, days, vendor, industry, type, search, includeUnapproved: includeUnapproved, classification: classification);
-    return Results.Json(new { generatedUtc = DateTimeOffset.UtcNow, query = new { days, vendor, industry, type, search, classification, includeUnapproved }, count = items.Count, items });
+    var policy = tlpPolicyService.Read();
+    var excludeAtOrAboveTlp = policy.ExcludeRestrictedFromApi && TlpLevels.IsValid(policy.ExportBlockThreshold) ? policy.ExportBlockThreshold : null;
+    var items = IocIndex.Read(database, days, vendor, industry, type, search, includeUnapproved: includeUnapproved, classification: classification, tlp: tlpFilter, excludeAtOrAboveTlp: excludeAtOrAboveTlp);
+    return Results.Json(new { generatedUtc = DateTimeOffset.UtcNow, query = new { days, vendor, industry, type, search, classification, tlp = tlpFilter, includeUnapproved }, count = items.Count, items });
 }).RequireRateLimiting(IocRateLimit);
 app.MapRazorPages();
 app.Run();

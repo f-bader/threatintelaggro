@@ -194,6 +194,59 @@
     </details>
   }
 </section>
+<section id="tlp-settings" class="panel tlp-settings-panel">
+  <div class="panel-head">
+    <div><div class="eyebrow">TRAFFIC LIGHT PROTOCOL</div><h2>TLP data-handling guardrails</h2></div>
+    <span class="api-key-status @(Model.CurrentTlpPolicy.AiBlockThreshold == TlpLevels.None ? "is-missing" : "is-active")">@(Model.CurrentTlpPolicy.AiBlockThreshold == TlpLevels.None ? "CLOUD AI UNRESTRICTED" : $"BLOCK >= {Model.CurrentTlpPolicy.AiBlockThreshold}")</span>
+  </div>
+  <p class="form-footnote tlp-settings-intro">Enforce Traffic Light Protocol boundaries before any outbound cloud AI, web search, KQL validator, RSS, or API call is constructed. Restricted items can route exclusively to a configured local/self-hosted model or wait for manual review.</p>
+  <form method="post" asp-page-handler="SaveTlpPolicy" asp-fragment="tlp-settings" class="tlp-settings-form">
+    <div class="tlp-threshold-grid">
+      <label>Block cloud AI at or above
+        <select asp-for="TlpAiThresholdInput">
+          @foreach (var level in TlpLevels.ThresholdOptions) { <option value="@level">@(level == TlpLevels.None ? "Off (do not block cloud AI)" : $"{level} and above")</option> }
+        </select>
+        <small>Prevents sending matching articles to external cloud providers or hosted web search.</small>
+      </label>
+      <label>Block external KQL validator at or above
+        <select asp-for="TlpKqlThresholdInput">
+          @foreach (var level in TlpLevels.ThresholdOptions) { <option value="@level">@(level == TlpLevels.None ? "Off (allow external KQL check)" : $"{level} and above")</option> }
+        </select>
+        <small>@(Model.KqlValidatorIsLocal ? "KqlValidator:IsLocal=true is set; local validator calls remain allowed." : "Prevents sending generated KQL to the external KQL validator.")</small>
+      </label>
+      <label>Exclude exports &amp; alerts at or above
+        <select asp-for="TlpExportThresholdInput">
+          @foreach (var level in TlpLevels.ExportThresholdOptions) { <option value="@level">@(level == TlpLevels.None ? "Off (do not exclude by TLP)" : $"{level} and above")</option> }
+        </select>
+        <small>Applies to the RSS, IOC API, CSV, and notification rules selected below.</small>
+      </label>
+    </div>
+    <div class="tlp-toggle-grid">
+      <label class="tlp-check"><input asp-for="TlpExcludeRssInput" type="checkbox"/><span>Exclude restricted items and their IOCs from private Briefing RSS feeds</span></label>
+      <label class="tlp-check"><input asp-for="TlpExcludeApiInput" type="checkbox"/><span>Exclude restricted IOCs from <code>/api/iocs</code> exports</span></label>
+      <label class="tlp-check"><input asp-for="TlpExcludeCsvInput" type="checkbox"/><span>Exclude restricted IOCs from CSV downloads</span></label>
+      <label class="tlp-check"><input asp-for="TlpBlockNotificationsInput" type="checkbox"/><span>Block outbound webhook, chat, and SMTP notifications for restricted items</span></label>
+      <label class="tlp-check"><input asp-for="TlpRouteLocalInput" type="checkbox"/><span>Route TLP-restricted AI stages exclusively to Local / Self-Hosted AI when configured</span></label>
+    </div>
+    <div class="tlp-local-grid">
+      <label>Local / self-hosted model ID for restricted TLP
+        <input asp-for="TlpLocalModelInput" list="ai-model-options" maxlength="200" placeholder="@(string.IsNullOrWhiteSpace(Model.LocalConfiguredDefaultModel) ? "e.g. qwen2.5:14b or llama3.1:8b" : $"Default from config: {Model.LocalConfiguredDefaultModel}")"/>
+        <small>@(Model.LocalProviderConfigured ? "Local endpoint is configured (AI:Providers:Local:Endpoint). Restricted items route here with hosted web search disabled." : "Local endpoint is not configured (set AI:Providers:Local:Endpoint). Restricted items will be held for manual review.")</small>
+      </label>
+      <label>Local AI reasoning effort
+        <select asp-for="TlpLocalEffortInput">
+          <option value="">Provider default</option>
+          <option value="none">None</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+        </select>
+        <small>Leave as Provider default for OpenAI-compatible local servers that ignore reasoning parameters.</small>
+      </label>
+    </div>
+    <button class="button button-primary" type="submit">SAVE TLP GUARDRAILS</button>
+  </form>
+</section>
 <section id="ai-settings" class="panel ai-settings-panel"><div class="panel-head"><div><div class="eyebrow">ANALYSIS ENGINE</div><h2>AI model and reasoning</h2></div><span class="api-key-status @(Model.AiProvidersReady ? "is-active" : "is-missing")">@(Model.AiProvidersReady ? "CONFIGURED" : Model.CurrentAiSettings.IsConfigured ? "PROVIDER MISSING" : "SETUP REQUIRED")</span></div>
 <p class="form-footnote ai-settings-status">Provider credentials and endpoints come from deployment configuration only. Model capability is checked when a request runs. Provider errors are shown on the affected article. Effort can affect response time and token use.</p>
 <ul class="ai-provider-list" aria-label="AI providers">@foreach (var provider in Model.ProviderStatuses) { <li><span class="api-key-status @(provider.Configured ? "is-active" : "is-missing")">@(provider.Configured ? "CONFIGURED" : "MISSING")</span><span><strong>@provider.DisplayName</strong><small>@provider.RetentionNote</small></span></li> }</ul>

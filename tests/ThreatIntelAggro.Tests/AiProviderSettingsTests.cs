@@ -101,9 +101,10 @@ public sealed class AiProviderSettingsTests
         Assert.Equal("detection-model", reloaded.DetectionModel);
         Assert.Contains(reloaded.ProviderOptions(reloaded.DetectionProvider, isDefault: false), option => option.Value == "openai");
         // and the page lists each provider with its retention note
-        Assert.Equal(["openai"], reloaded.ProviderStatuses.Select(x => x.Id));
+        Assert.Equal(["openai", "local"], reloaded.ProviderStatuses.Select(x => x.Id));
         Assert.All(reloaded.ProviderStatuses, status => Assert.False(string.IsNullOrWhiteSpace(status.RetentionNote)));
         Assert.True(reloaded.ProviderStatuses.Single(x => x.Id == "openai").Configured);
+        Assert.False(reloaded.ProviderStatuses.Single(x => x.Id == "local").Configured);
     }
 
     [Fact]

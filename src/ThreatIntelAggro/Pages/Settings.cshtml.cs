@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace ThreatIntelAggro.Pages;
 
-public sealed class SettingsModel(AppDatabase database, AiModelSettingsService aiModelSettings, AiProviderRegistry aiProviders, BriefingService briefings, HomeFeedRoute? homeRoute = null, BackupManager? backups = null, IHttpClientFactory? httpClients = null, IConfiguration? configuration = null, NotificationSettingsService? notificationSettings = null, NotificationService? notificationService = null) : PageModel
+public sealed class SettingsModel(AppDatabase database, AiModelSettingsService aiModelSettings, AiProviderRegistry aiProviders, BriefingService briefings, HomeFeedRoute? homeRoute = null, BackupManager? backups = null, IHttpClientFactory? httpClients = null, IConfiguration? configuration = null, NotificationSettingsService? notificationSettings = null, NotificationService? notificationService = null, TlpPolicyService? tlpPolicyService = null) : PageModel
 {
     public IReadOnlyList<Dictionary<string, string?>> BriefingFollows { get; private set; } = [];
     public IReadOnlyList<string> AvailableBriefingVendors { get; private set; } = [];
@@ -73,6 +73,20 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     public bool AiProvidersReady { get; private set; }
     public bool ShowStageOverrides { get; private set; }
     public bool KqlValidatorEnabled => configuration?.GetValue("KqlValidator:Enabled", true) ?? true;
+    public bool KqlValidatorIsLocal => configuration?.GetValue("KqlValidator:IsLocal", false) ?? false;
+    public bool LocalProviderConfigured => aiProviders.IsConfigured(AiProviderIds.Local);
+    public string? LocalConfiguredDefaultModel => aiProviders.LocalDefaultModel;
+    public TlpPolicySettings CurrentTlpPolicy { get; private set; } = new();
+    [BindProperty] public string TlpAiThresholdInput { get; set; } = TlpLevels.AmberStrict;
+    [BindProperty] public string TlpKqlThresholdInput { get; set; } = TlpLevels.AmberStrict;
+    [BindProperty] public string TlpExportThresholdInput { get; set; } = TlpLevels.AmberStrict;
+    [BindProperty] public bool TlpExcludeRssInput { get; set; } = true;
+    [BindProperty] public bool TlpExcludeApiInput { get; set; } = true;
+    [BindProperty] public bool TlpExcludeCsvInput { get; set; }
+    [BindProperty] public bool TlpBlockNotificationsInput { get; set; } = true;
+    [BindProperty] public bool TlpRouteLocalInput { get; set; } = true;
+    [BindProperty] public string TlpLocalModelInput { get; set; } = "";
+    [BindProperty] public string TlpLocalEffortInput { get; set; } = "";
 
     private bool StageOverridesEntered() => new[]
     {
@@ -144,6 +158,41 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     {
         Load();
         if (!string.IsNullOrWhiteSpace(GeneratedApiKey) || !string.IsNullOrWhiteSpace(GeneratedBriefingFeedUrl)) Response.Headers.CacheControl = "no-store";
+    }
+
+    public IActionResult OnPostSaveTlpPolicy()
+    {
+        if (!TlpLevels.IsValidThreshold(TlpAiThresholdInput) ||
+            !TlpLevels.IsValidThreshold(TlpKqlThresholdInput) ||
+            !TlpLevels.IsValidThreshold(TlpExportThresholdInput))
+        {
+            Notice = "Select valid TLP thresholds.";
+            Load();
+            return Page();
+        }
+        try
+        {
+            var service = tlpPolicyService ?? new TlpPolicyService(database, configuration);
+            CurrentTlpPolicy = service.Save(new TlpPolicySettings(
+                AiBlockThreshold: TlpLevels.NormalizeThreshold(TlpAiThresholdInput),
+                KqlValidatorBlockThreshold: TlpLevels.NormalizeThreshold(TlpKqlThresholdInput),
+                ExportBlockThreshold: TlpLevels.NormalizeThreshold(TlpExportThresholdInput),
+                ExcludeRestrictedFromRss: TlpExcludeRssInput,
+                ExcludeRestrictedFromApi: TlpExcludeApiInput,
+                ExcludeRestrictedFromCsv: TlpExcludeCsvInput,
+                BlockRestrictedNotifications: TlpBlockNotificationsInput,
+                RouteRestrictedToLocalAi: TlpRouteLocalInput,
+                LocalAiModel: (TlpLocalModelInput ?? "").Trim(),
+                LocalAiEffort: TlpLocalEffortInput ?? ""));
+            Notice = "TLP data-handling guardrails saved.";
+            return RedirectToPage();
+        }
+        catch (ArgumentException ex)
+        {
+            Notice = ex.ParamName is null ? ex.Message : ex.Message.Replace($" (Parameter '{ex.ParamName}')", "", StringComparison.Ordinal);
+            Load();
+            return Page();
+        }
     }
 
     public IActionResult OnPostSaveAiSettings()
@@ -609,6 +658,17 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         var latestByChannel = notificationService?.ReadLatestByChannel();
         NotificationChannels = notificationSettings?.ReadChannelViews(latestByChannel) ?? [];
         RecentNotificationDeliveries = notificationService?.ReadRecentDeliveries(20) ?? [];
+        CurrentTlpPolicy = (tlpPolicyService ?? new TlpPolicyService(database, configuration)).Read();
+        TlpAiThresholdInput = CurrentTlpPolicy.AiBlockThreshold;
+        TlpKqlThresholdInput = CurrentTlpPolicy.KqlValidatorBlockThreshold;
+        TlpExportThresholdInput = CurrentTlpPolicy.ExportBlockThreshold;
+        TlpExcludeRssInput = CurrentTlpPolicy.ExcludeRestrictedFromRss;
+        TlpExcludeApiInput = CurrentTlpPolicy.ExcludeRestrictedFromApi;
+        TlpExcludeCsvInput = CurrentTlpPolicy.ExcludeRestrictedFromCsv;
+        TlpBlockNotificationsInput = CurrentTlpPolicy.BlockRestrictedNotifications;
+        TlpRouteLocalInput = CurrentTlpPolicy.RouteRestrictedToLocalAi;
+        TlpLocalModelInput = CurrentTlpPolicy.LocalAiModel;
+        TlpLocalEffortInput = CurrentTlpPolicy.LocalAiEffort;
     }
 }
 

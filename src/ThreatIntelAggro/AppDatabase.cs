@@ -36,6 +36,7 @@ public sealed class AppDatabase : IDisposable
                     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, url TEXT NOT NULL UNIQUE,
                     interval_hours INTEGER NOT NULL DEFAULT 6, enabled INTEGER NOT NULL DEFAULT 1, ioc_auto_approve INTEGER NOT NULL DEFAULT 0,
                     source_type TEXT NOT NULL DEFAULT 'rss', fetch_route TEXT NOT NULL DEFAULT 'default',
+                    tlp TEXT NOT NULL DEFAULT 'TLP:CLEAR',
                     last_checked_utc TEXT, last_error TEXT, created_utc TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS articles (
@@ -47,6 +48,7 @@ public sealed class AppDatabase : IDisposable
                     source_ledger_json TEXT NOT NULL DEFAULT '[]',
                     category TEXT NOT NULL DEFAULT 'Existing Research', category_manual INTEGER NOT NULL DEFAULT 0,
                     screenshot_data_url TEXT, screenshot_metadata_json TEXT,
+                    tlp TEXT NOT NULL DEFAULT 'TLP:CLEAR',
                     UNIQUE(feed_title, url)
                 );
                 CREATE INDEX IF NOT EXISTS ix_articles_published ON articles(published_utc DESC);
@@ -177,6 +179,7 @@ public sealed class AppDatabase : IDisposable
                 "ALTER TABLE feeds ADD COLUMN ioc_auto_approve INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE feeds ADD COLUMN source_type TEXT NOT NULL DEFAULT 'rss'",
                 "ALTER TABLE feeds ADD COLUMN fetch_route TEXT NOT NULL DEFAULT 'default'",
+                "ALTER TABLE feeds ADD COLUMN tlp TEXT NOT NULL DEFAULT 'TLP:CLEAR'",
                 "ALTER TABLE articles ADD COLUMN ai_status TEXT NOT NULL DEFAULT 'pending'",
                 "ALTER TABLE articles ADD COLUMN ai_error TEXT",
                 "ALTER TABLE articles ADD COLUMN content_text TEXT NOT NULL DEFAULT ''",
@@ -187,7 +190,8 @@ public sealed class AppDatabase : IDisposable
                 "ALTER TABLE articles ADD COLUMN category TEXT NOT NULL DEFAULT 'Existing Research'",
                 "ALTER TABLE articles ADD COLUMN category_manual INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE articles ADD COLUMN screenshot_data_url TEXT",
-                "ALTER TABLE articles ADD COLUMN screenshot_metadata_json TEXT"
+                "ALTER TABLE articles ADD COLUMN screenshot_metadata_json TEXT",
+                "ALTER TABLE articles ADD COLUMN tlp TEXT NOT NULL DEFAULT 'TLP:CLEAR'"
             }) { try { Exec(migration); } catch (InvalidOperationException e) when (e.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase)) { } }
             Exec("""
                 CREATE TRIGGER IF NOT EXISTS group_override_insert AFTER INSERT ON article_group_overrides

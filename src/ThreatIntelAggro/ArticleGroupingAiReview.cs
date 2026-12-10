@@ -45,7 +45,8 @@ public sealed class ArticleGroupingAiReviewer(
     AppDatabase database,
     AiStageRunner runner,
     ILogger<ArticleGroupingAiReviewer> log,
-    AiModelSettingsService? modelSettings = null)
+    AiModelSettingsService? modelSettings = null,
+    TlpPolicyService? tlpPolicy = null)
 {
     public const string PromptVersion = "v1";
     private const string DefaultModel = "gpt-6-luna";
@@ -130,7 +131,7 @@ public sealed class ArticleGroupingAiReviewer(
         var settings = ArticleGroupingAiSettings.Read(database);
         if (!settings.Enabled)
             return 0;
-        if (!TryResolveStage(out var provider, out var model) || !runner.Providers.IsConfigured(provider))
+        if (!TryResolveStage(out _, out _))
             return 0;
 
         var existingPairs = new HashSet<(long Left, long Right)>();
@@ -162,11 +163,22 @@ public sealed class ArticleGroupingAiReviewer(
         var acceptedCount = 0;
         var callsMade = 0;
 
+        var policyService = tlpPolicy ?? new TlpPolicyService(database);
+        var ai = modelSettings?.Read() ?? new AiModelSettings(Model: DefaultModel, Effort: "low");
         foreach (var candidate in candidates)
         {
             if (callsMade >= settings.Budget) break;
             if (!rowById.TryGetValue(candidate.LeftId, out var leftRow) || !rowById.TryGetValue(candidate.RightId, out var rightRow))
                 continue;
+
+            var pairTlp = TlpLevels.Max(leftRow.GetValueOrDefault("tlp"), rightRow.GetValueOrDefault("tlp"));
+            var decision = policyService.ResolveStage(ai, runner.Providers, AiModelSettings.GroupMembershipReviewStage, pairTlp);
+            if (!decision.Allowed || !runner.Providers.IsConfigured(decision.Provider))
+                continue;
+
+            var provider = decision.Provider;
+            var model = decision.Model.Trim();
+            if (model.Length == 0) continue;
 
             var leftPacket = BuildArticlePacket(candidate.LeftId, leftRow);
             var rightPacket = BuildArticlePacket(candidate.RightId, rightRow);
@@ -176,8 +188,8 @@ public sealed class ArticleGroupingAiReviewer(
             callsMade++;
             try
             {
-                var decision = await EvaluatePairAsync(candidate, leftPacket, rightPacket, provider, model, cancellationToken);
-                if (decision is null) continue;
+                var decisionResult = await EvaluatePairAsync(candidate, leftPacket, rightPacket, provider, model, pairTlp, cancellationToken);
+                if (decisionResult is null) continue;
 
                 database.Execute("""
                     INSERT INTO article_group_ai_reviews(
@@ -193,11 +205,11 @@ public sealed class ArticleGroupingAiReviewer(
                         updated_utc=excluded.updated_utc
                     """,
                     cacheKey, candidate.LeftId, candidate.RightId, candidate.AnchorKey, model, PromptVersion,
-                    decision.Relationship, decision.AnchorLabel, decision.Reason,
-                    JsonSerializer.Serialize(decision.Citations), decision.Accepted ? 1 : 0,
+                    decisionResult.Relationship, decisionResult.AnchorLabel, decisionResult.Reason,
+                    JsonSerializer.Serialize(decisionResult.Citations), decisionResult.Accepted ? 1 : 0,
                     DateTimeOffset.UtcNow.ToString("O"));
                 existingCacheKeys.Add(cacheKey);
-                if (decision.Accepted) acceptedCount++;
+                if (decisionResult.Accepted) acceptedCount++;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex) when (ex is HttpRequestException or JsonException or InvalidOperationException or KeyNotFoundException or InvalidCastException or OperationCanceledException)
@@ -234,6 +246,7 @@ public sealed class ArticleGroupingAiReviewer(
         ArticlePacket right,
         string provider,
         string model,
+        string pairTlp,
         CancellationToken cancellationToken)
     {
         var schema = new JsonObject
@@ -290,7 +303,8 @@ public sealed class ArticleGroupingAiReviewer(
                 Schema = schema,
                 SchemaName = "article_group_membership_review",
                 MaxOutputTokens = 700,
-                RequestTimeout = TimeSpan.FromSeconds(30)
+                RequestTimeout = TimeSpan.FromSeconds(30),
+                Tlp = pairTlp
             },
             cancellationToken);
 

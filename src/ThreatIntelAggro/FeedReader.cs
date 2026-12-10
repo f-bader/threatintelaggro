@@ -14,8 +14,9 @@ public sealed class FeedReader(SafePublicFetcher fetcher, AppDatabase database, 
 
     public async Task<int> RefreshAsync(long feedId, CancellationToken cancellationToken = default)
     {
-        var feed = database.Query("SELECT id,title,url,interval_hours,source_type,fetch_route FROM feeds WHERE id=? AND enabled=1", feedId).FirstOrDefault();
+        var feed = database.Query("SELECT id,title,url,interval_hours,source_type,fetch_route,tlp FROM feeds WHERE id=? AND enabled=1", feedId).FirstOrDefault();
         if (feed is null) return 0;
+        var feedTlp = TlpLevels.Normalize(feed.GetValueOrDefault("tlp"));
         var url = feed["url"]!;
         try
         {
@@ -28,7 +29,7 @@ public sealed class FeedReader(SafePublicFetcher fetcher, AppDatabase database, 
                 var advisor = selectedHomeRoute?.CreateGitHubReader() ?? githubAdvisories
                     ?? throw new InvalidOperationException("GitHub advisory collection is not configured.");
                 var count = await advisor
-                    .RefreshAsync(database, feedId, feed["title"] ?? "GitHub advisories", url, cancellationToken);
+                    .RefreshAsync(database, feedId, feed["title"] ?? "GitHub advisories", url, cancellationToken, feedTlp);
                 database.Execute("UPDATE feeds SET last_checked_utc=?,last_error=NULL WHERE id=?", DateTimeOffset.UtcNow.ToString("O"), feedId);
                 log.LogInformation("GitHub advisory source {FeedId} refresh found {ArticleCount} new entries", feedId, count);
                 return count;
@@ -67,9 +68,9 @@ public sealed class FeedReader(SafePublicFetcher fetcher, AppDatabase database, 
                 var summaryNode = item.Elements().FirstOrDefault(x => x.Name.LocalName is "encoded" or "content" or "summary" or "description");
                 var summary = Text(summaryNode) ?? string.Empty;
                 if (summary.Length > 5000) summary = summary[..5000];
-                added += database.Execute("INSERT OR IGNORE INTO articles(feed_id,feed_title,title,url,summary,published_utc,first_seen_utc) VALUES(?,?,?,?,?,?,?)",
+                added += database.Execute("INSERT OR IGNORE INTO articles(feed_id,feed_title,title,url,summary,published_utc,first_seen_utc,tlp) VALUES(?,?,?,?,?,?,?,?)",
                     feedId, feedTitle, Limit(Text(item.Elements().FirstOrDefault(x => x.Name.LocalName == "title")) ?? itemUrl, 500), articleUri.ToString(), summary,
-                    hasDate ? published.ToUniversalTime().ToString("O") : null, now.ToString("O"));
+                    hasDate ? published.ToUniversalTime().ToString("O") : null, now.ToString("O"), feedTlp);
             }
             database.Execute("UPDATE feeds SET last_checked_utc=?,last_error=NULL WHERE id=?", now.ToString("O"), feedId);
             log.LogInformation("Feed {FeedId} refresh found {ArticleCount} new entries", feedId, added);

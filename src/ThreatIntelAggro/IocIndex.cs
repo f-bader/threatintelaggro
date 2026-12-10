@@ -8,12 +8,13 @@ public sealed record IocRecord(
     string Confidence, string Basis, string ArticleId, string ArticleTitle,
     string ArticleUrl, string ArticleDate, string[] Vendors, string[] Industries,
     string[] Mitre, bool Approved, DateTimeOffset? ExpiresUtc, string? OriginalRole = null,
-    [property: JsonIgnore] bool Archived = false, [property: JsonIgnore] bool Excluded = false, [property: JsonIgnore] bool Expired = false);
+    [property: JsonIgnore] bool Archived = false, [property: JsonIgnore] bool Excluded = false, [property: JsonIgnore] bool Expired = false,
+    string ArticleTlp = TlpLevels.Clear);
 
 public static class IocIndex
 {
     public static IReadOnlyList<IocRecord> Read(AppDatabase database, int? days = null,
-        string? vendor = null, string? industry = null, string? type = null, string? search = null, bool archived = false, bool includeUnapproved = false, bool includeNonActionable = false, string? classification = null, bool includeFiltered = false, IReadOnlyCollection<long>? articleIds = null)
+        string? vendor = null, string? industry = null, string? type = null, string? search = null, bool archived = false, bool includeUnapproved = false, bool includeNonActionable = false, string? classification = null, bool includeFiltered = false, IReadOnlyCollection<long>? articleIds = null, string? tlp = null, string? excludeAtOrAboveTlp = null)
     {
         var args = new List<object?>();
         var dateFilter = "";
@@ -29,7 +30,7 @@ public static class IocIndex
             dateFilter += " AND a.id IN (SELECT value FROM json_each(?))";
             args.Add(ids);
         }
-        var articles = database.Query($"SELECT a.id,a.title,a.url,a.published_utc,a.first_seen_utc,a.analysis_json FROM articles a WHERE a.analysis_json IS NOT NULL {dateFilter} ORDER BY COALESCE(a.published_utc,a.first_seen_utc) DESC", args.ToArray());
+        var articles = database.Query($"SELECT a.id,a.title,a.url,a.published_utc,a.first_seen_utc,COALESCE(a.tlp,'TLP:CLEAR') AS tlp,a.analysis_json FROM articles a WHERE a.analysis_json IS NOT NULL {dateFilter} ORDER BY COALESCE(a.published_utc,a.first_seen_utc) DESC", args.ToArray());
         var records = new List<IocRecord>();
         var exclusions = IocExclusionMatcher.Load(database);
         var dismissed = database.Query("SELECT article_id,ioc_type,ioc_value FROM ioc_dismissals")
@@ -42,8 +43,13 @@ public static class IocIndex
         foreach (var row in database.Query("SELECT article_id,ioc_type,ioc_value,role FROM ioc_role_overrides"))
             roleOverrides[DismissalKey(row["article_id"] ?? "", row["ioc_type"] ?? "", row["ioc_value"] ?? "")] = row["role"] ?? "";
         var approvalDays = ExpirySettings.Read(database);
+        var normalizedTlpFilter = TlpLevels.IsValid(tlp) ? TlpLevels.Normalize(tlp) : null;
+        var hasExcludeThreshold = TlpLevels.IsValid(excludeAtOrAboveTlp);
         foreach (var article in articles)
         {
+            var articleTlp = TlpLevels.Normalize(article.GetValueOrDefault("tlp"));
+            if (hasExcludeThreshold && TlpLevels.MeetsOrExceeds(articleTlp, excludeAtOrAboveTlp)) continue;
+            if (normalizedTlpFilter is not null && !string.Equals(articleTlp, normalizedTlpFilter, StringComparison.Ordinal)) continue;
             try
             {
                 using var document = JsonDocument.Parse(article["analysis_json"]!);
@@ -74,7 +80,7 @@ public static class IocIndex
                     DateTimeOffset? expiresUtc = DateTimeOffset.TryParse(articleDate, out var observed) && expiryDays > 0 ? observed.AddDays(expiryDays) : null;
                     var isExpired = expiresUtc is not null && expiresUtc <= DateTimeOffset.UtcNow;
                     if (!includeFiltered && isExpired) continue;
-                    var record = new IocRecord(typeName, value, normalizedValue, effectiveRole, Text(ioc, "context"), Text(ioc, "confidence"), Text(ioc, "basis"), article["id"]!, article["title"] ?? "", article["url"] ?? "", articleDate, vendors, industries, mitre, isApproved, expiresUtc, overridden ? originalRole : null, isArchived, isExcluded, isExpired);
+                    var record = new IocRecord(typeName, value, normalizedValue, effectiveRole, Text(ioc, "context"), Text(ioc, "confidence"), Text(ioc, "basis"), article["id"]!, article["title"] ?? "", article["url"] ?? "", articleDate, vendors, industries, mitre, isApproved, expiresUtc, overridden ? originalRole : null, isArchived, isExcluded, isExpired, articleTlp);
                     if (!Contains(vendors, vendor) || !Contains(industries, industry) || (!string.IsNullOrWhiteSpace(type) && !record.Type.Equals(type, StringComparison.OrdinalIgnoreCase))) continue;
                     if (!string.IsNullOrWhiteSpace(search) && !string.Join(' ', record.Type, record.Value, record.NormalizedValue, record.Role, record.Context, record.ArticleTitle, string.Join(' ', vendors), string.Join(' ', industries), string.Join(' ', mitre)).Contains(search, StringComparison.OrdinalIgnoreCase)) continue;
                     records.Add(record);

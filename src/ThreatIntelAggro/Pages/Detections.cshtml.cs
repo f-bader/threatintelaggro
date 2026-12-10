@@ -33,9 +33,10 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
     [BindProperty(SupportsGet = true)] public string? Severity { get; set; }
     [BindProperty(SupportsGet = true)] public string? ReviewStatus { get; set; }
     [BindProperty(SupportsGet = true)] public string? ValidationState { get; set; }
+    [BindProperty(SupportsGet = true)] public string? Tlp { get; set; }
     public int ActiveCount => database.ScalarInt("SELECT COUNT(*) FROM detections WHERE archived=0");
     public int ArchivedCount => database.ScalarInt("SELECT COUNT(*) FROM detections WHERE archived=1");
-    public bool HasActiveFilters => !string.IsNullOrWhiteSpace(Search) || !string.IsNullOrWhiteSpace(Severity) || !string.IsNullOrWhiteSpace(ReviewStatus) || !string.IsNullOrWhiteSpace(ValidationState) || ArticleId is > 0 || State == "archived";
+    public bool HasActiveFilters => !string.IsNullOrWhiteSpace(Search) || !string.IsNullOrWhiteSpace(Severity) || !string.IsNullOrWhiteSpace(ReviewStatus) || !string.IsNullOrWhiteSpace(ValidationState) || !string.IsNullOrWhiteSpace(Tlp) || ArticleId is > 0 || State == "archived";
     public void OnGet() => Load();
     public IActionResult OnPostUpdate(long id, string status, string? returnState)
     {
@@ -140,7 +141,8 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
         Search = string.IsNullOrWhiteSpace(Search) ? null : Search.Trim()[..Math.Min(Search.Trim().Length, 200)];
         Severity = Severity?.Trim().ToLowerInvariant() is "informational" or "low" or "medium" or "high" ? Severity.Trim().ToLowerInvariant() : null;
         ReviewStatus = ReviewStatus?.Trim().ToLowerInvariant() is "new" or "reviewing" or "accepted" or "rejected" or "implemented" ? ReviewStatus.Trim().ToLowerInvariant() : null;
-        ValidationState = ValidationState?.Trim().ToLowerInvariant() is "valid" or "invalid" or "unavailable" or "pending" ? ValidationState.Trim().ToLowerInvariant() : null;
+        ValidationState = ValidationState?.Trim().ToLowerInvariant() is "valid" or "invalid" or "blocked" or "unavailable" or "pending" ? ValidationState.Trim().ToLowerInvariant() : null;
+        Tlp = TlpLevels.IsValid(Tlp) ? TlpLevels.Normalize(Tlp) : null;
 
         var clauses = new List<string> { State == "archived" ? "d.archived=1" : "d.archived=0" };
         var args = new List<object?>();
@@ -148,6 +150,7 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
         if (Severity is not null) { clauses.Add("LOWER(d.severity)=?"); args.Add(Severity); }
         if (ReviewStatus is not null) { clauses.Add("LOWER(d.status)=?"); args.Add(ReviewStatus); }
         if (ValidationState is not null) { clauses.Add("LOWER(d.validation_state)=?"); args.Add(ValidationState); }
+        if (Tlp is not null) { clauses.Add("COALESCE(a.tlp,'TLP:CLEAR')=?"); args.Add(Tlp); }
         if (Search is not null)
         {
             clauses.Add("(d.alert_title LIKE ? ESCAPE '\\' OR d.description LIKE ? ESCAPE '\\' OR d.kql LIKE ? ESCAPE '\\' OR d.mitre_json LIKE ? ESCAPE '\\' OR d.xdr_techniques_json LIKE ? ESCAPE '\\' OR a.title LIKE ? ESCAPE '\\')");
@@ -155,10 +158,10 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
             args.Add(term); args.Add(term); args.Add(term); args.Add(term); args.Add(term); args.Add(term);
         }
         _cveEnrichments = VulnerabilityEnrichmentStore.ReadAllEnriched(database);
-        Items = database.Query($"SELECT d.*,a.title AS article_title,a.url AS article_url,a.analysis_json AS article_analysis_json FROM detections d JOIN articles a ON a.id=d.article_id WHERE {string.Join(" AND ", clauses)} ORDER BY d.created_utc DESC", args.ToArray());
-        var allVisible = ArticleId is not > 0 && Severity is null && ReviewStatus is null && ValidationState is null && Search is null
+        Items = database.Query($"SELECT d.*,a.title AS article_title,a.url AS article_url,a.analysis_json AS article_analysis_json,COALESCE(a.tlp,'TLP:CLEAR') AS article_tlp FROM detections d JOIN articles a ON a.id=d.article_id WHERE {string.Join(" AND ", clauses)} ORDER BY d.created_utc DESC", args.ToArray());
+        var allVisible = ArticleId is not > 0 && Severity is null && ReviewStatus is null && ValidationState is null && Tlp is null && Search is null
             ? Items
-            : database.Query("SELECT d.*,a.title AS article_title,a.url AS article_url,a.analysis_json AS article_analysis_json FROM detections d JOIN articles a ON a.id=d.article_id WHERE d.archived=? ORDER BY d.created_utc DESC", State == "archived" ? 1 : 0);
+            : database.Query("SELECT d.*,a.title AS article_title,a.url AS article_url,a.analysis_json AS article_analysis_json,COALESCE(a.tlp,'TLP:CLEAR') AS article_tlp FROM detections d JOIN articles a ON a.id=d.article_id WHERE d.archived=? ORDER BY d.created_utc DESC", State == "archived" ? 1 : 0);
         Overlaps = State == "archived" ? new Dictionary<long, IReadOnlyList<DetectionOverlap>>() : DetectionOverlapMatcher.FindForQueue(Items, allVisible);
         Families = allVisible.Where(x => !string.IsNullOrEmpty(x["family_id"]))
             .GroupBy(x => x["family_id"]!, StringComparer.Ordinal)
@@ -173,7 +176,8 @@ public sealed class DetectionsModel(AppDatabase database) : PageModel
         search = Search,
         severity = Severity,
         reviewStatus = ReviewStatus,
-        validationState = ValidationState
+        validationState = ValidationState,
+        tlp = Tlp
     });
 
     private static string EscapeLike(string value) => value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("%", "\\%", StringComparison.Ordinal).Replace("_", "\\_", StringComparison.Ordinal);
