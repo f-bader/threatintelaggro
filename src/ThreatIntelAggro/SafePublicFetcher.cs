@@ -129,7 +129,64 @@ public sealed class SafePublicFetcher : IDisposable
         }
     }
 
-    private static void ValidateUri(Uri uri)
+    public async Task PostJsonAsync(string url, string jsonBody, IReadOnlyDictionary<string, string>? headers, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        try
+        {
+            var uri = new Uri(url);
+            ValidateUri(uri);
+            await SendWebhookPostAsync(_client, uri, jsonBody, headers, deadline.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("Webhook delivery exceeded its deadline.");
+        }
+    }
+
+    internal static async Task SendWebhookPostAsync(HttpClient client, Uri uri, string jsonBody, IReadOnlyDictionary<string, string>? headers, CancellationToken cancellationToken)
+    {
+        ValidateWebhookSchemeAndUserInfo(uri);
+        using var request = new HttpRequestMessage(HttpMethod.Post, uri)
+        {
+            Content = new StringContent(jsonBody, Encoding.UTF8, "application/json")
+        };
+        request.Headers.UserAgent.ParseAdd("ThreatIntelAggro/0.1 (+https://github.com/f-bader/threatintelaggro)");
+        if (headers is not null)
+        {
+            foreach (var (name, value) in headers)
+            {
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrEmpty(value)) continue;
+                if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) || name.Equals("Host", StringComparison.OrdinalIgnoreCase)) continue;
+                request.Headers.TryAddWithoutValidation(name.Trim(), value);
+            }
+        }
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if ((int)response.StatusCode is >= 300 and < 400)
+            throw new HttpRequestException($"Webhook destination {RedactedUrl(uri)} returned HTTP {(int)response.StatusCode} redirect, which is not permitted.", null, response.StatusCode);
+        if (!response.IsSuccessStatusCode)
+        {
+            var bodySnippet = await ReadDiagnosticSnippetAsync(response.Content, cancellationToken);
+            var details = $"Webhook destination {RedactedUrl(uri)} returned HTTP {(int)response.StatusCode} {response.ReasonPhrase}.";
+            if (!string.IsNullOrWhiteSpace(bodySnippet)) details += $" Response snippet: {bodySnippet}";
+            throw new HttpRequestException(details, null, response.StatusCode);
+        }
+    }
+
+    internal static void ValidateWebhookSchemeAndUserInfo(Uri uri)
+    {
+        if (!uri.IsAbsoluteUri || uri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(uri.UserInfo))
+            throw new InvalidOperationException("Only HTTP/HTTPS webhook URLs without credentials are allowed.");
+    }
+
+    internal static string RedactedUrl(Uri uri)
+    {
+        var port = uri.IsDefaultPort ? "" : $":{uri.Port}";
+        return $"{uri.Scheme}://{uri.Host}{port}/[redacted]";
+    }
+
+    internal static void ValidateUri(Uri uri)
     {
         if (!uri.IsAbsoluteUri || uri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(uri.UserInfo))
             throw new InvalidOperationException("Only public HTTP/HTTPS sources without credentials are allowed.");

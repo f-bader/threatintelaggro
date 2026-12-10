@@ -62,6 +62,28 @@ OpenAI requests use the Responses API with `store: false`. Analysis stages run i
 
 For Compose, add these settings explicitly to the service environment.
 
+## Outbound notifications
+
+Webhook URLs, custom headers, and SMTP credentials are configured through deployment configuration (`appsettings.json` or environment variables) and masked in **Settings → Outbound notifications**. By default, HTTP webhook destinations are checked against `SafePublicFetcher` rules (public HTTP/HTTPS without credentials, no redirects, and public DNS resolution).
+
+| Setting | Purpose |
+| --- | --- |
+| `Notifications__Enabled` | Global switch for automatic outbound alerts. Default `true` |
+| `Notifications__PublicBaseUrl` | Optional public base URL (for example `https://aggro.example.com`) used for direct article and briefing links inside alerts |
+| `Notifications__AllowPrivateDestinations` | Set `true` only if an admin-configured webhook intentionally targets a private/internal network address. Default `false` |
+| `Notifications__Channels__0__Id` | Stable channel identifier used for `(article_id, channel)` and `(briefing_id, channel)` deduplication |
+| `Notifications__Channels__0__Name` | Display name shown in Settings |
+| `Notifications__Channels__0__Type` | Transport: `webhook`, `teams`, `slack`, `discord`, or `smtp` |
+| `Notifications__Channels__0__Enabled` | Whether the channel is enabled in configuration. Default `true` |
+| `Notifications__Channels__0__Triggers` | Comma-separated triggers: `time_critical`, `followed_match`, `briefing` (defaults to all three if omitted) |
+| `Notifications__Channels__0__Url` | Destination URL for `webhook`, `teams`, `slack`, or `discord` channels |
+| `Notifications__Channels__0__Headers__<Name>` | Optional HTTP header(s) sent with webhook requests (header values are never displayed in Settings) |
+| `Notifications__Channels__0__Host` / `Port` / `UseTls` | SMTP server host, port (default `587`), and TLS toggle (default `true`) for `smtp` channels |
+| `Notifications__Channels__0__Username` / `Password` | Optional SMTP authentication credentials |
+| `Notifications__Channels__0__From` / `To` | Sender address and comma-separated recipient address(es) for `smtp` channels |
+
+Settings allows toggling per-channel trigger routing, sending a test probe, and viewing or retrying recent delivery logs without exposing destination secrets.
+
 ## Optional Tailscale feed routing
 
 Prepare an approved Tailscale exit node and make `/dev/net/tun` available on the Docker host. Add `AGGRO_TAILSCALE_EXIT_NODE` with the node's Tailscale IP and `AGGRO_TAILSCALE_AUTHKEY` with an enrollment key to `.env`.

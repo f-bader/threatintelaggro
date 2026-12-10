@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 
 namespace ThreatIntelAggro;
 
-public sealed class AnalysisService(HttpClient http, SafePublicFetcher fetcher, AppDatabase db, IConfiguration config, ILogger<AnalysisService> log, AiModelSettingsService aiSettings, AiStageRunner runner)
+public sealed class AnalysisService(HttpClient http, SafePublicFetcher fetcher, AppDatabase db, IConfiguration config, ILogger<AnalysisService> log, AiModelSettingsService aiSettings, AiStageRunner runner, NotificationService? notifications = null)
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     // One key per distinct pair: "kql-repair-0" stands for every repair stage, "screenshot-extraction" for the stages that use the default pair.
@@ -413,6 +413,8 @@ public sealed class AnalysisService(HttpClient http, SafePublicFetcher fetcher, 
                             """, detection);
                     if (db.ScalarInt("SELECT COALESCE(f.ioc_auto_approve,0) FROM articles a LEFT JOIN feeds f ON f.id=a.feed_id WHERE a.id=?", id) == 1) IocIndex.ApproveArticle(db, id, articleJson);
                 });
+                try { notifications?.EvaluateArticle(id); }
+                catch (Exception ex) { log.LogWarning(ex, "Outbound notification evaluation failed for article {ArticleId}", id); }
                 return true;
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)

@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace ThreatIntelAggro.Pages;
 
-public sealed class SettingsModel(AppDatabase database, AiModelSettingsService aiModelSettings, AiProviderRegistry aiProviders, BriefingService briefings, HomeFeedRoute? homeRoute = null, BackupManager? backups = null, IHttpClientFactory? httpClients = null, IConfiguration? configuration = null) : PageModel
+public sealed class SettingsModel(AppDatabase database, AiModelSettingsService aiModelSettings, AiProviderRegistry aiProviders, BriefingService briefings, HomeFeedRoute? homeRoute = null, BackupManager? backups = null, IHttpClientFactory? httpClients = null, IConfiguration? configuration = null, NotificationSettingsService? notificationSettings = null, NotificationService? notificationService = null) : PageModel
 {
     public IReadOnlyList<Dictionary<string, string?>> BriefingFollows { get; private set; } = [];
     public IReadOnlyList<string> AvailableBriefingVendors { get; private set; } = [];
@@ -17,6 +17,10 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     public string DefaultCoverageView { get; private set; } = InboxCoverageSettings.DefaultView;
     public bool GroupingAiReviewEnabled { get; private set; }
     public int GroupingAiReviewBudget { get; private set; } = ArticleGroupingAiSettings.DefaultBudget;
+    public bool NotificationsGloballyEnabled { get; private set; } = true;
+    public IReadOnlyList<NotificationChannelView> NotificationChannels { get; private set; } = [];
+    public IReadOnlyList<NotificationDeliverySummary> RecentNotificationDeliveries { get; private set; } = [];
+    public int ActiveNotificationChannelCount => NotificationChannels.Count(c => c.IsActive);
     public BackupSummary? BackupInfo { get; private set; }
     [TempData] public string? GeneratedBriefingFeedUrl { get; set; }
     [BindProperty] public string FollowKind { get; set; } = "vendor";
@@ -386,6 +390,45 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         return RedirectToPage();
     }
 
+    public IActionResult OnPostSaveNotificationChannel(string? channelId, bool enabled, string[]? triggers)
+    {
+        if (notificationSettings is null)
+        {
+            Notice = "Notification settings service is unavailable.";
+            return RedirectToPage();
+        }
+        Notice = notificationSettings.SaveChannelOverride(channelId ?? "", enabled, triggers ?? [])
+            ? "Outbound notification channel routing saved."
+            : "Notification channel could not be updated. Check deployment configuration.";
+        return RedirectToPage();
+    }
+
+    public async Task<IActionResult> OnPostTestNotificationAsync(string? channelId, CancellationToken cancellationToken)
+    {
+        if (notificationService is null)
+        {
+            Notice = "Outbound notification service is unavailable.";
+            return RedirectToPage();
+        }
+        var requestBaseUrl = HttpContext is null ? null : $"{Request.Scheme}://{Request.Host}";
+        var result = await notificationService.SendTestAsync(channelId ?? "", requestBaseUrl, cancellationToken);
+        Notice = result.Success ? result.Message : $"Test notification failed: {result.Message}";
+        return RedirectToPage();
+    }
+
+    public IActionResult OnPostRetryNotificationDelivery(long deliveryId)
+    {
+        if (notificationService is null)
+        {
+            Notice = "Outbound notification service is unavailable.";
+            return RedirectToPage();
+        }
+        Notice = notificationService.RetryDelivery(deliveryId)
+            ? "Failed delivery queued for retry."
+            : "Delivery is not in a failed state.";
+        return RedirectToPage();
+    }
+
     public IActionResult OnPostToggleM365(bool enabled)
     {
         IocExclusionSettings.Set(database, "exclude_m365_endpoints", enabled ? "true" : "false");
@@ -562,6 +605,10 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         HostArtifactExpiryDays = ExpiryDays.HostArtifact;
         CertificateExpiryDays = ExpiryDays.Certificate;
         OtherExpiryDays = ExpiryDays.Other;
+        NotificationsGloballyEnabled = notificationSettings?.IsGloballyEnabled ?? true;
+        var latestByChannel = notificationService?.ReadLatestByChannel();
+        NotificationChannels = notificationSettings?.ReadChannelViews(latestByChannel) ?? [];
+        RecentNotificationDeliveries = notificationService?.ReadRecentDeliveries(20) ?? [];
     }
 }
 

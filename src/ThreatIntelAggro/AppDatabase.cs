@@ -146,6 +146,29 @@ public sealed class AppDatabase : IDisposable
                 );
                 CREATE INDEX IF NOT EXISTS ix_cve_enrichment_kev ON cve_enrichment(in_kev);
                 CREATE INDEX IF NOT EXISTS ix_detections_created ON detections(created_utc DESC);
+                CREATE TABLE IF NOT EXISTS notification_deliveries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    target_type TEXT NOT NULL CHECK(target_type IN ('article','briefing','test')),
+                    target_id INTEGER NOT NULL DEFAULT 0,
+                    channel_id TEXT NOT NULL,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    transport TEXT NOT NULL,
+                    triggers_json TEXT NOT NULL DEFAULT '[]',
+                    payload_summary TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL CHECK(status IN ('pending','sent','failed')),
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL,
+                    sent_utc TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS ix_notification_deliveries_dedup
+                    ON notification_deliveries(target_type, target_id, channel_id)
+                    WHERE target_type IN ('article','briefing');
+                CREATE INDEX IF NOT EXISTS ix_notification_deliveries_status
+                    ON notification_deliveries(status, id);
+                CREATE INDEX IF NOT EXISTS ix_notification_deliveries_channel_updated
+                    ON notification_deliveries(channel_id, updated_utc DESC, id DESC);
                 """);
             // Upgrade databases created by earlier local builds.
             foreach (var migration in new[] {
