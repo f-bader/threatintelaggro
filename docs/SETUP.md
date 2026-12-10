@@ -49,13 +49,18 @@ Choose the default provider, model and reasoning effort in Settings. Per-stage o
 
 Each analysis keeps the providers, models and efforts it started with across retries. A reanalysis uses the current settings. When an analysis's saved provider is no longer configured, the article fails before any request, and the next retry uses the current settings.
 
-Credentials and endpoints come from deployment configuration only. Settings shows whether each provider is configured, never the values, and lists what each provider retains. OpenAI requests send `store: false`; background analysis keeps a response on OpenAI briefly so it can be polled. The README's AI data processing section has the details. **Load model IDs** lists the selected provider's models and makes no generation request. Settings lists the providers this version supports: OpenAI.
+Credentials and endpoints come from deployment configuration only. Settings shows whether each provider is configured, never the values, and lists what each provider retains. OpenAI requests send `store: false`; background analysis keeps a response on OpenAI briefly so it can be polled. The README's AI data processing section has the details. **Load model IDs** lists the selected provider's models and makes no generation request. Settings lists the providers this version supports: OpenAI and Local / Self-Hosted (OpenAI-compatible `/chat/completions` endpoints such as Ollama, vLLM, LM Studio, or llama.cpp).
 
 | Setting | Purpose |
 | --- | --- |
 | `AI__Providers__OpenAI__ApiKey` | OpenAI credential. `OpenAI__ApiKey` and `OPENAI_API_KEY` are still read as fallbacks |
 | `AI__Providers__OpenAI__MaxOutputTokens` | OpenAI output cap, 1,000–64,000 tokens. Falls back to `OpenAI__MaxOutputTokens`, then 32,000. Without a configured cap, an analysis stage that hits the limit is retried once at 64,000. Briefing and group naming keep their own fixed caps |
+| `AI__Providers__Local__Endpoint` | Base URL for a local/self-hosted OpenAI-compatible server (for example `http://127.0.0.1:11434/v1`). `LOCAL_AI_ENDPOINT` is read as fallback |
+| `AI__Providers__Local__ApiKey` | Optional API key for the local/self-hosted endpoint (`LOCAL_AI_API_KEY` fallback) |
+| `AI__Providers__Local__Model` | Optional default local model ID used when routing TLP-restricted stages (`LOCAL_AI_MODEL` fallback) |
+| `AI__Providers__Local__MaxOutputTokens` | Local/self-hosted output cap, 1,000–64,000 tokens |
 | `KqlValidator__Enabled` | `false` stops sending generated KQL to the validator and hides the Settings probe; detections then show validation as unavailable. Default `true` |
+| `KqlValidator__IsLocal` | Set `true` only if `KqlValidator__Endpoint` points to a self-hosted local validator so TLP guardrails allow validating restricted items against it. Default `false` |
 | `KqlValidator__Endpoint` | Validator endpoint, default `https://mcp.xdrinternals.com/mcp` |
 
 OpenAI requests use the Responses API with `store: false`. Analysis stages run in background mode, which keeps a response on OpenAI briefly so it can be polled; an analysis resumes polling the same response after a restart. KQL assistance and validation use the validator endpoint unless it is switched off. Provider errors and validation results appear in the application; they name the provider, not its endpoint.

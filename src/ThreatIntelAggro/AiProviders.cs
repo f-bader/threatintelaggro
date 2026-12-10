@@ -15,16 +15,18 @@ namespace ThreatIntelAggro;
 public static class AiProviderIds
 {
     public const string OpenAI = "openai";
+    public const string Local = "local";
 
     public static string DisplayName(string provider) => provider switch
     {
         OpenAI => "OpenAI",
+        Local => "Local / Self-Hosted",
         _ => provider
     };
 }
 
 /// <summary>What a provider can do, declared by the app rather than discovered.</summary>
-public sealed record AiProviderCapabilities(bool ForceSearch, bool Background);
+public sealed record AiProviderCapabilities(bool ForceSearch, bool Background, bool IsLocal = false, bool HostedSearch = true);
 
 /// <summary>
 /// An AI provider call failed. The message is composed by the app and names the provider ID,
@@ -43,14 +45,25 @@ public sealed class AiProviderException(string message, HttpStatusCode? statusCo
 public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClientFactory clients)
 {
     public const string OpenAIHttpClientName = "AI.OpenAI";
+    public const string LocalHttpClientName = "AI.Local";
     private readonly object _gate = new();
     private (string Key, OpenAIClient Client)? _openAi;
+    private (string Endpoint, string Key, OpenAIClient Client)? _local;
 
     public string? OpenAIApiKey => First(configuration["AI:Providers:OpenAI:ApiKey"], configuration["OpenAI:ApiKey"], Environment.GetEnvironmentVariable("OPENAI_API_KEY"));
+    public string? LocalEndpoint => First(configuration["AI:Providers:Local:Endpoint"], Environment.GetEnvironmentVariable("LOCAL_AI_ENDPOINT"));
+    public string? LocalApiKey => First(configuration["AI:Providers:Local:ApiKey"], Environment.GetEnvironmentVariable("LOCAL_AI_API_KEY"));
+    public string? LocalDefaultModel => First(configuration["AI:Providers:Local:Model"], Environment.GetEnvironmentVariable("LOCAL_AI_MODEL"));
+
+    private bool HasValidLocalEndpoint =>
+        Uri.TryCreate(LocalEndpoint, UriKind.Absolute, out var uri) &&
+        uri.Scheme is "http" or "https" &&
+        string.IsNullOrEmpty(uri.UserInfo);
 
     public bool IsConfigured(string provider) => provider switch
     {
         AiProviderIds.OpenAI => OpenAIApiKey is not null,
+        AiProviderIds.Local => HasValidLocalEndpoint,
         _ => false
     };
 
@@ -60,7 +73,8 @@ public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClient
 
     public AiProviderCapabilities Capabilities(string provider) => provider switch
     {
-        AiProviderIds.OpenAI => new(ForceSearch: true, Background: true),
+        AiProviderIds.OpenAI => new(ForceSearch: true, Background: true, IsLocal: false, HostedSearch: true),
+        AiProviderIds.Local => new(ForceSearch: false, Background: false, IsLocal: true, HostedSearch: false),
         _ => throw new InvalidOperationException($"AI provider '{provider}' is not supported.")
     };
 
@@ -68,6 +82,7 @@ public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClient
     public static string RetentionNote(string provider) => provider switch
     {
         AiProviderIds.OpenAI => "Requests send store: false. Background analysis keeps a response briefly on OpenAI so it can be polled.",
+        AiProviderIds.Local => "Requests stay on your configured local/self-hosted OpenAI-compatible endpoint (AI:Providers:Local:Endpoint). No hosted web search is sent.",
         _ => ""
     };
 
@@ -75,6 +90,7 @@ public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClient
     public static int MaxOutputTokensLimit(string provider) => provider switch
     {
         AiProviderIds.OpenAI => 64000,
+        AiProviderIds.Local => 64000,
         _ => 0
     };
 
@@ -84,6 +100,7 @@ public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClient
         var keys = provider switch
         {
             AiProviderIds.OpenAI => new[] { configuration["AI:Providers:OpenAI:MaxOutputTokens"], configuration["OpenAI:MaxOutputTokens"] },
+            AiProviderIds.Local => new[] { configuration["AI:Providers:Local:MaxOutputTokens"] },
             _ => Array.Empty<string?>()
         };
         foreach (var value in keys)
@@ -91,9 +108,10 @@ public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClient
         return null;
     }
 
-    public IChatClient GetChatClient(string provider) => provider switch
+    public IChatClient GetChatClient(string provider, string? model = null) => provider switch
     {
         AiProviderIds.OpenAI => OpenAIClientFor().GetResponsesClient().AsIChatClient(),
+        AiProviderIds.Local => OpenAIClientForLocal().GetChatClient(string.IsNullOrWhiteSpace(model) ? (LocalDefaultModel ?? "local-model") : model).AsIChatClient(),
         _ => throw new InvalidOperationException($"AI provider '{provider}' is not supported.")
     };
 
@@ -107,6 +125,7 @@ public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClient
             var ids = provider switch
             {
                 AiProviderIds.OpenAI => await ListOpenAIModelsAsync(cancellationToken),
+                AiProviderIds.Local => await ListLocalModelsAsync(cancellationToken),
                 _ => throw new InvalidOperationException($"AI provider '{provider}' is not supported.")
             };
             return ids
@@ -124,6 +143,35 @@ public sealed class AiProviderRegistry(IConfiguration configuration, IHttpClient
     {
         var models = await OpenAIClientFor().GetOpenAIModelClient().GetModelsAsync(cancellationToken);
         return models.Value.Select(model => model.Id);
+    }
+
+    private async Task<IEnumerable<string>> ListLocalModelsAsync(CancellationToken cancellationToken)
+    {
+        var models = await OpenAIClientForLocal().GetOpenAIModelClient().GetModelsAsync(cancellationToken);
+        return models.Value.Select(model => model.Id);
+    }
+
+    private OpenAIClient OpenAIClientForLocal()
+    {
+        if (!HasValidLocalEndpoint)
+            throw new InvalidOperationException("AI provider 'local' has no valid configured endpoint (AI:Providers:Local:Endpoint).");
+        var endpoint = LocalEndpoint!.Trim();
+        var key = LocalApiKey ?? "local";
+        lock (_gate)
+        {
+            if (_local is { } cached && cached.Endpoint == endpoint && cached.Key == key) return cached.Client;
+            var options = new OpenAIClientOptions
+            {
+                Endpoint = new Uri(endpoint, UriKind.Absolute),
+                Transport = new HttpClientPipelineTransport(clients.CreateClient(LocalHttpClientName)),
+                RetryPolicy = new ClientRetryPolicy(0),
+                NetworkTimeout = TimeSpan.FromMinutes(30)
+            };
+            options.AddPolicy(new RawResponseCapture(), PipelinePosition.PerCall);
+            var client = new OpenAIClient(new ApiKeyCredential(key), options);
+            _local = (endpoint, key, client);
+            return client;
+        }
     }
 
     private OpenAIClient OpenAIClientFor()
@@ -229,6 +277,7 @@ public sealed record AiStageRequest(string StageKey, string Provider, string Mod
     public int? MaxOutputTokens { get; init; }
     /// <summary>Limit for each individual provider request.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(90);
+    public string Tlp { get; init; } = TlpLevels.Clear;
 }
 
 public sealed record AiStageResult(string Text, string CitationsJson, string? ActualModel, long? InputTokens, long? OutputTokens);
@@ -238,21 +287,34 @@ public sealed record AiStageResult(string Text, string CitationsJson, string? Ac
 /// options, handles background mode and resume, maps errors, and extracts text, citations, usage and the actual model
 /// in one place. Stages with a persistence key are stored in <c>analysis_responses</c> exactly as before.
 /// </summary>
-public sealed class AiStageRunner(AiProviderRegistry providers, AppDatabase db, ILogger<AiStageRunner> log)
+public sealed class AiStageRunner(AiProviderRegistry providers, AppDatabase db, ILogger<AiStageRunner> log, TlpPolicyService? tlpPolicy = null)
 {
     private const int OutputLimitRetryTokens = 64000;
     private const int DefaultMaxOutputTokens = 32000;
     private sealed class MaxOutputTokensException(string message) : InvalidOperationException(message) { }
 
 
-    public AiProviderRegistry Providers => providers;
+    private readonly TlpPolicyService _tlpPolicy = tlpPolicy ?? new TlpPolicyService(db);
 
-    public Task<AiStageResult> RunAsync(AiStageRequest request, CancellationToken ct) =>
-        request.Persistence is null ? RunOnceAsync(request, ct) : RunPersistedAsync(request, null, ct);
+    public AiProviderRegistry Providers => providers;
+    public TlpPolicyService TlpPolicy => _tlpPolicy;
+
+    public Task<AiStageResult> RunAsync(AiStageRequest request, CancellationToken ct)
+    {
+        var policy = (tlpPolicy ?? new TlpPolicyService(db)).Read();
+        var tlp = TlpLevels.Normalize(request.Tlp);
+        if (policy.BlocksCloudAi(tlp))
+        {
+            if (!providers.Capabilities(request.Provider).IsLocal)
+                throw new TlpPolicyBlockedException($"Blocked AI stage '{request.StageKey}' for {tlp} data: external cloud provider '{AiProviderIds.DisplayName(request.Provider)}' is not permitted at threshold {policy.AiBlockThreshold}.");
+            request = request with { Search = AiSearchMode.None, Tlp = tlp };
+        }
+        return request.Persistence is null ? RunOnceAsync(request, ct) : RunPersistedAsync(request, null, ct);
+    }
 
     private async Task<AiStageResult> RunOnceAsync(AiStageRequest request, CancellationToken ct)
     {
-        var client = providers.GetChatClient(request.Provider);
+        var client = providers.GetChatClient(request.Provider, request.Model);
         var cap = request.MaxOutputTokens ?? providers.ConfiguredMaxOutputTokens(request.Provider) ?? DefaultMaxOutputTokens;
         var (response, rawBody) = await SendAsync(request, token => client.GetResponseAsync(Messages(request), Options(request, cap, background: false), token), ct);
         var state = ResponseState.From(response, rawBody);
@@ -275,7 +337,7 @@ public sealed class AiStageRunner(AiProviderRegistry providers, AppDatabase db, 
                 stageKey == "research" || stageKey == "article-analysis" && ContainsSearchExcerpts(existing["result_text"]));
         if (reusable) return StoredResult(existing!);
 
-        var client = providers.GetChatClient(request.Provider);
+        var client = providers.GetChatClient(request.Provider, request.Model);
         if (existing is not null && existing["status"] is not ("failed" or "completed"))
         {
             var resumeHandle = existing["resume_handle"];
@@ -318,9 +380,10 @@ public sealed class AiStageRunner(AiProviderRegistry providers, AppDatabase db, 
         var background = providers.Capabilities(request.Provider).Background;
         var (submitted, submittedBody) = await SendAsync(request, token => client.GetResponseAsync(Messages(request), Options(request, cap, background), token), ct);
         var state = ResponseState.From(submitted, submittedBody);
-        if (string.IsNullOrWhiteSpace(submitted.ResponseId)) throw new InvalidOperationException(NoResponseIdMessage(request.Provider));
+        if (background && string.IsNullOrWhiteSpace(submitted.ResponseId)) throw new InvalidOperationException(NoResponseIdMessage(request.Provider));
+        var responseId = string.IsNullOrWhiteSpace(submitted.ResponseId) ? $"sync-{Guid.NewGuid():N}" : submitted.ResponseId;
         var handle = submitted.ContinuationToken is { } token ? Convert.ToBase64String(token.ToBytes().Span) : null;
-        db.Execute("UPDATE analysis_responses SET response_id=?,status=?,actual_model=?,resume_handle=?,updated_utc=? WHERE article_id=? AND stage_key=?", submitted.ResponseId, state.Status, submitted.ModelId, handle, Now(), articleId, stageKey);
+        db.Execute("UPDATE analysis_responses SET response_id=?,status=?,actual_model=?,resume_handle=?,updated_utc=? WHERE article_id=? AND stage_key=?", responseId, state.Status, submitted.ModelId, handle, Now(), articleId, stageKey);
         try
         {
             if (state.Status is "queued" or "in_progress")
@@ -455,7 +518,7 @@ public sealed class AiStageRunner(AiProviderRegistry providers, AppDatabase db, 
         };
         if (request.Schema is not null)
             options.ResponseFormat = ChatResponseFormat.ForJsonSchema(JsonSerializer.SerializeToElement(request.Schema), request.SchemaName);
-        if (request.Search != AiSearchMode.None)
+        if (request.Search != AiSearchMode.None && providers.Capabilities(request.Provider).HostedSearch)
         {
             options.Tools = [new HostedWebSearchTool()];
             if (request.Search == AiSearchMode.Required && providers.Capabilities(request.Provider).ForceSearch) options.ToolMode = ChatToolMode.RequireAny;

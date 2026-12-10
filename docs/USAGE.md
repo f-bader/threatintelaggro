@@ -2,7 +2,7 @@
 
 ## Collect and review
 
-Add RSS/Atom feeds or GitHub repositories under Sources, or import an OPML file. Submit an individual public URL or screenshot from the inbox. Review source excerpts, coverage limitations, and classification before using a finding.
+Add RSS/Atom feeds or GitHub repositories under Sources, or import an OPML file. Assign a default TLP level (`TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, or `TLP:RED`) per feed or per ad-hoc URL/screenshot submission, and adjust an article's TLP in the Inbox when needed. Review source excerpts, coverage limitations, and classification before using a finding.
 
 Inbox filters include search, article state, category, and followed vendors, industries, and products. Settings controls the default coverage view. Graph and Insights summarize relationships in analyzed articles.
 
@@ -36,9 +36,10 @@ curl -H "Authorization: Bearer $AGGRO_API_KEY" \
 | `days` or `n` | Lookback of 1–3650 days, default 7, based on publication or first-seen time |
 | `vendor`, `industry`, `type`, `search` | Optional filters |
 | `classification` | `malicious`, `suspicious`, or `context` |
+| `tlp` | Optional TLP filter (`TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, `TLP:RED`) |
 | `includeUnapproved` | `true` explicitly includes actionable indicators awaiting approval |
 
-Context-only indicators are excluded even when requested or approved. All `/api/*` routes require the bearer key. `/health` returns the database health status without a key.
+Context-only indicators are excluded even when requested or approved. Indicators from articles at or above the configured TLP export threshold are also excluded by default. All `/api/*` routes require the bearer key. `/health` returns the database health status without a key.
 
 ## Briefings and RSS
 

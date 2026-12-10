@@ -13,7 +13,9 @@ public sealed class IocsModel(AppDatabase database) : PageModel
     public string[] Industries { get; private set; } = [];
     public string[] Types { get; private set; } = [];
     public string[] Classifications { get; private set; } = [];
+    public string[] Tlps { get; private set; } = [];
     public string ApiExampleUrl { get; private set; } = "/api/iocs?days=30";
+    public TlpPolicySettings TlpPolicy { get; private set; } = new();
     public IocExpiryDays ExpiryDays { get; private set; } = ExpirySettings.ReadDefaults();
     public int TotalInRange { get; private set; }
     public int ArchivedCount { get; private set; }
@@ -29,6 +31,7 @@ public sealed class IocsModel(AppDatabase database) : PageModel
     [BindProperty(SupportsGet = true)] public string State { get; set; } = "active";
     [BindProperty(SupportsGet = true)] public string Approval { get; set; } = "all";
     [BindProperty(SupportsGet = true)] public string Classification { get; set; } = "all";
+    [BindProperty(SupportsGet = true)] public string? Tlp { get; set; }
     [BindProperty(SupportsGet = true)] public bool IncludeUnapproved { get; set; }
 
     public void OnGet() => Load();
@@ -36,10 +39,10 @@ public sealed class IocsModel(AppDatabase database) : PageModel
     public IActionResult OnGetCsv()
     {
         Load();
-        var builder = new StringBuilder("type,value,normalized_value,approval,expires_utc,role,context,confidence,basis,article_title,article_url,article_date,vendors,industries,mitre\r\n");
-        foreach (var ioc in Records.Where(ioc => IocIndex.IsActionableRole(ioc.Role)))
+        var builder = new StringBuilder("type,value,normalized_value,approval,expires_utc,role,tlp,context,confidence,basis,article_title,article_url,article_date,vendors,industries,mitre\r\n");
+        foreach (var ioc in Records.Where(ioc => IocIndex.IsActionableRole(ioc.Role) && !TlpPolicy.BlocksCsvExport(ioc.ArticleTlp)))
         {
-            var row = new[] { ioc.Type, ioc.Value, ioc.NormalizedValue ?? "", ioc.Approved ? "approved" : "unapproved", ioc.ExpiresUtc?.ToString("O") ?? "", ioc.Role, ioc.Context, ioc.Confidence, ioc.Basis, ioc.ArticleTitle, ioc.ArticleUrl, ioc.ArticleDate, string.Join("; ", ioc.Vendors), string.Join("; ", ioc.Industries), string.Join("; ", ioc.Mitre) };
+            var row = new[] { ioc.Type, ioc.Value, ioc.NormalizedValue ?? "", ioc.Approved ? "approved" : "unapproved", ioc.ExpiresUtc?.ToString("O") ?? "", ioc.Role, ioc.ArticleTlp, ioc.Context, ioc.Confidence, ioc.Basis, ioc.ArticleTitle, ioc.ArticleUrl, ioc.ArticleDate, string.Join("; ", ioc.Vendors), string.Join("; ", ioc.Industries), string.Join("; ", ioc.Mitre) };
             builder.AppendJoin(',', row.Select(Csv)).Append("\r\n");
         }
         return File(Encoding.UTF8.GetBytes(builder.ToString()), "text/csv; charset=utf-8", $"threat-intel-aggro-iocs-{Days}d.csv");
@@ -51,6 +54,8 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         State = State == "archived" ? "archived" : "active";
         Approval = Approval is "approved" or "pending" ? Approval : "all";
         Classification = Classification is "suspicious" or "malicious" or "context" ? Classification : "all";
+        Tlp = TlpLevels.IsValid(Tlp) ? TlpLevels.Normalize(Tlp) : null;
+        TlpPolicy = new TlpPolicyService(database).Read();
         ExpiryDays = ExpirySettings.Read(database);
         var archived = State == "archived";
         var all = IocIndex.Read(database, Days, includeUnapproved: true, includeNonActionable: true, includeFiltered: true);
@@ -61,11 +66,12 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         ContextCount = all.Count(x => !IocIndex.IsActionableRole(x.Role));
         PendingCount = all.Count(x => !x.Approved);
         var visible = all.Where(x => !x.Excluded && !x.Expired && x.Archived == archived).ToArray();
-        Classifications = new[] { "malicious", "suspicious", "context" }.Where(c => c == Classification || visible.Any(x => IocIndex.MatchesClassification(x.Role, c) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && MatchesSearch(x, Search))).ToArray();
-        Vendors = FacetValues(visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && MatchesSearch(x, Search)).SelectMany(x => x.Vendors));
-        Industries = FacetValues(visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Matches(x.Type, Type) && MatchesSearch(x, Search)).SelectMany(x => x.Industries));
-        Types = FacetValues(visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && MatchesSearch(x, Search)).Select(x => x.Type));
-        Records = visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && MatchesSearch(x, Search)).ToArray();
+        Classifications = new[] { "malicious", "suspicious", "context" }.Where(c => c == Classification || visible.Any(x => IocIndex.MatchesClassification(x.Role, c) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && Matches(x.ArticleTlp, Tlp) && MatchesSearch(x, Search))).ToArray();
+        Tlps = TlpLevels.All.Where(t => t == Tlp || visible.Any(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && x.ArticleTlp.Equals(t, StringComparison.OrdinalIgnoreCase) && MatchesSearch(x, Search))).ToArray();
+        Vendors = FacetValues(visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && Matches(x.ArticleTlp, Tlp) && MatchesSearch(x, Search)).SelectMany(x => x.Vendors));
+        Industries = FacetValues(visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Matches(x.Type, Type) && Matches(x.ArticleTlp, Tlp) && MatchesSearch(x, Search)).SelectMany(x => x.Industries));
+        Types = FacetValues(visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.ArticleTlp, Tlp) && MatchesSearch(x, Search)).Select(x => x.Type));
+        Records = visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && Matches(x.ArticleTlp, Tlp) && MatchesSearch(x, Search)).ToArray();
         var apiFilters = new Dictionary<string, string?>
         {
             ["days"] = Days.ToString(System.Globalization.CultureInfo.InvariantCulture),
@@ -74,6 +80,7 @@ public sealed class IocsModel(AppDatabase database) : PageModel
             ["industry"] = Industry,
             ["search"] = Search,
             ["classification"] = Classification == "all" ? null : Classification,
+            ["tlp"] = Tlp,
             ["includeUnapproved"] = IncludeUnapproved ? "true" : null
         }.Where(x => !string.IsNullOrWhiteSpace(x.Value));
         ApiExampleUrl = Microsoft.AspNetCore.WebUtilities.QueryHelpers.AddQueryString("/api/iocs", apiFilters);
@@ -98,7 +105,7 @@ public sealed class IocsModel(AppDatabase database) : PageModel
     public IActionResult OnPostClassify(long articleId, string iocType, string iocValue, string? role)
     {
         if (!IocIndex.SetReviewedRole(database, articleId, iocType, iocValue, role)) return BadRequest("Invalid indicator or classification.");
-        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, includeUnapproved = IncludeUnapproved });
+        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, tlp = Tlp, includeUnapproved = IncludeUnapproved });
     }
 
     private sealed record BulkIndicator(long ArticleId, string Type, string Value);
@@ -160,19 +167,19 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         }
         catch (InvalidOperationException ex) { return BadRequest(ex.Message); }
 
-        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, includeUnapproved = IncludeUnapproved });
+        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, tlp = Tlp, includeUnapproved = IncludeUnapproved });
     }
 
     public IActionResult OnPostResetClassification(long articleId, string iocType, string iocValue)
     {
         IocIndex.ResetReviewedRole(database, articleId, iocType, iocValue);
-        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, includeUnapproved = IncludeUnapproved });
+        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, tlp = Tlp, includeUnapproved = IncludeUnapproved });
     }
 
     private IActionResult SaveApproval(long articleId, string iocType, string iocValue)
     {
         IocIndex.Approve(database, articleId, iocType, iocValue);
-        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, includeUnapproved = IncludeUnapproved });
+        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, tlp = Tlp, includeUnapproved = IncludeUnapproved });
     }
 
     private IActionResult ChangeArchive(long articleId, string iocType, string iocValue, bool archive)
@@ -181,7 +188,7 @@ public sealed class IocsModel(AppDatabase database) : PageModel
             database.Execute("INSERT OR IGNORE INTO ioc_dismissals(article_id,ioc_type,ioc_value,dismissed_utc) VALUES(?,?,?,?)", articleId, iocType, iocValue, DateTimeOffset.UtcNow.ToString("O"));
         else
             database.Execute("DELETE FROM ioc_dismissals WHERE article_id=? AND ioc_type=? AND ioc_value=?", articleId, iocType, iocValue);
-        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, includeUnapproved = IncludeUnapproved });
+        return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, tlp = Tlp, includeUnapproved = IncludeUnapproved });
     }
 
     public string DefangedValue(IocRecord ioc) => BriefingIndicators.Defang(ioc.Type, ioc.NormalizedValue ?? ioc.Value);
@@ -214,7 +221,7 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         return normalized.Length > 0 ? normalized : null;
     }
 
-    private IActionResult RedirectToCurrentView() => RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, includeUnapproved = IncludeUnapproved });
+    private IActionResult RedirectToCurrentView() => RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, tlp = Tlp, includeUnapproved = IncludeUnapproved });
 
     public string? VirusTotalUrl(IocRecord ioc)
     {

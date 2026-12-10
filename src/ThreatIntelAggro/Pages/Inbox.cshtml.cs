@@ -27,7 +27,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
     public string[] MitreMappings { get; private set; } = [];
     public string[] ThreatActors { get; private set; } = [];
     public string[] CategoryOptions => ArticleCategories.PriorityOrder;
-    public int ActiveFilterCount => new[] { Industry, Vendor, Product, Mitre, ThreatActor, Category, MinEpss }.Count(x => !string.IsNullOrWhiteSpace(x)) + (FollowedOnly ? 1 : 0) + (KevOnly ? 1 : 0);
+    public int ActiveFilterCount => new[] { Industry, Vendor, Product, Mitre, ThreatActor, Category, MinEpss, Tlp }.Count(x => !string.IsNullOrWhiteSpace(x)) + (FollowedOnly ? 1 : 0) + (KevOnly ? 1 : 0);
     public bool HasActiveFilters => ActiveFilterCount > 0 || !string.IsNullOrWhiteSpace(Search) || State != "unread" || !string.IsNullOrWhiteSpace(GroupKey);
     public bool DiagnosticsVisible { get; private set; }
     public bool IsTruncated => ResultCount >= 100;
@@ -60,12 +60,14 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
     [BindProperty(SupportsGet = true)] public bool FollowedOnly { get; set; }
     [BindProperty(SupportsGet = true)] public bool FiltersOpen { get; set; }
     [BindProperty(SupportsGet = true)] public string? Category { get; set; }
+    [BindProperty(SupportsGet = true)] public string? Tlp { get; set; }
     [BindProperty(SupportsGet = true)] public string Sort { get; set; } = "recent";
     [BindProperty(SupportsGet = true)] public string GroupView { get; set; } = "";
     [BindProperty(SupportsGet = true)] public string? GroupKey { get; set; }
     [BindProperty(SupportsGet = true)] public bool ShowIgnoredGroups { get; set; }
     [BindProperty] public string AdHocUrl { get; set; } = "";
     [BindProperty] public IFormFile? AdHocImage { get; set; }
+    [BindProperty] public string AdHocTlp { get; set; } = TlpLevels.Clear;
     [BindProperty] public List<long> SelectedIds { get; set; } = [];
 
     private bool IsAsyncAction => HttpContext is not null && Request.Headers.XRequestedWith.ToString() == "XMLHttpRequest";
@@ -75,6 +77,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
     public async Task OnGetAsync(CancellationToken cancellationToken = default)
     {
         if (!ArticleCategories.IsValid(Category)) Category = null;
+        Tlp = TlpLevels.IsValid(Tlp) ? TlpLevels.Normalize(Tlp) : null;
         MinEpss = NormalizeMinEpss(MinEpss);
         Sort = NormalizeSort(Sort);
         GroupView = string.IsNullOrEmpty(GroupView)
@@ -103,6 +106,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         if (State == "unread") conditions.Add("is_read=0");
         else if (State == "read") conditions.Add("is_read=1");
         if (!string.IsNullOrWhiteSpace(Category)) { conditions.Add("category=?"); args.Add(Category); }
+        if (!string.IsNullOrWhiteSpace(Tlp)) { conditions.Add("COALESCE(tlp,'TLP:CLEAR')=?"); args.Add(Tlp); }
         if (!string.IsNullOrWhiteSpace(Search))
         {
             conditions.Add("(title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR feed_title LIKE ? ESCAPE '\\')");
@@ -113,7 +117,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         var ordering = Sort == "priority"
             ? "CASE category WHEN 'Time-Critical Threat' THEN 0 WHEN 'Novel Research' THEN 1 WHEN 'Actionable IOCs' THEN 2 WHEN 'Existing Research' THEN 3 ELSE 4 END,COALESCE(published_utc,first_seen_utc) DESC"
             : "COALESCE(published_utc,first_seen_utc) DESC";
-        var select = "SELECT id,title,url,summary,published_utc,first_seen_utc,is_read,feed_title,ai_status,ai_error,analysis_json,source_ledger_json,screenshot_metadata_json,CASE WHEN screenshot_data_url IS NOT NULL THEN '1' ELSE '0' END AS has_screenshot,category,evidence_verified FROM articles";
+        var select = "SELECT id,title,url,summary,published_utc,first_seen_utc,is_read,feed_title,ai_status,ai_error,analysis_json,source_ledger_json,screenshot_metadata_json,CASE WHEN screenshot_data_url IS NOT NULL THEN '1' ELSE '0' END AS has_screenshot,category,evidence_verified,COALESCE(tlp,'TLP:CLEAR') AS tlp FROM articles";
         var flat = GroupView == "articles" || grouping is null;
         var needsInMemoryFilter = FollowedOnly || KevOnly || !string.IsNullOrWhiteSpace(MinEpss) || Sort == "vuln" || new[] { Industry, Vendor, Product, Mitre, ThreatActor }.Any(value => !string.IsNullOrWhiteSpace(value));
         var limit = flat && !needsInMemoryFilter ? " LIMIT 100" : "";
@@ -160,6 +164,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         followedOnly = FollowedOnly ? true : (bool?)null,
         filtersOpen = FiltersOpen ? true : (bool?)null,
         category = Category,
+        tlp = Tlp,
         sort = Sort == "priority" ? "priority" : null,
         groupView = GroupView,
         showIgnoredGroups = ShowIgnoredGroups ? true : (bool?)null,
@@ -245,6 +250,19 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
             return File(bytes, mediaType);
         }
         catch (FormatException) { return NotFound(); }
+    }
+
+    public IActionResult OnPostTlp(long id, string? selectedTlp, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? categoryFilter, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null, string? tlp = null, string? product = null)
+    {
+        if (!TlpLevels.IsValid(selectedTlp))
+        {
+            if (IsAsyncAction) return BadRequest("Invalid TLP level.");
+            return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = product ?? Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category = categoryFilter, tlp = TlpLevels.IsValid(tlp) ? TlpLevels.Normalize(tlp) : null, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
+        }
+        var normalized = TlpLevels.Normalize(selectedTlp);
+        database.Execute("UPDATE articles SET tlp=? WHERE id=?", normalized, id);
+        if (IsAsyncAction) return new JsonResult(new { success = true, message = $"Article TLP updated to {normalized}." });
+        return RedirectToPage(new { state = returnState ?? "unread", search, industry, vendor, product = product ?? Product, mitre, threatActor, kevOnly = kevOnly ? true : (bool?)null, minEpss = NormalizeMinEpss(minEpss), filtersOpen, category = categoryFilter, tlp = TlpLevels.IsValid(tlp) ? TlpLevels.Normalize(tlp) : null, sort = NormalizeSort(sort), followedOnly, groupView, showIgnoredGroups, groupKey });
     }
 
     public IActionResult OnPostCategory(long id, string? selectedCategory, string? returnState, string? search, string? industry, string? vendor, string? mitre, string? threatActor, bool filtersOpen, string? categoryFilter, string? sort, bool followedOnly = false, string? groupView = "articles", bool showIgnoredGroups = false, string? groupKey = null, bool kevOnly = false, string? minEpss = null)
@@ -342,7 +360,7 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
                     break;
                 case "analyze":
                     var status = database.Query("SELECT ai_status FROM articles WHERE id=?", id).FirstOrDefault()?["ai_status"];
-                    if (status is "pending" or "failed") { analyzer.QueueAnalysis(id); changed++; }
+                    if (status is "pending" or "failed" or "held") { analyzer.QueueAnalysis(id); changed++; }
                     break;
                 case "reanalyze":
                     if (analyzer.QueueReanalysis(id)) changed++;
@@ -476,9 +494,10 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
         if (pageName.Length > 400) pageName = pageName[..400];
         var now = DateTimeOffset.UtcNow.ToString("O");
         var feedTitle = uri is null ? "Ad hoc · Screenshot" : $"Ad hoc · {uri.Host}";
-        database.Execute("INSERT INTO articles(feed_id,feed_title,title,url,summary,published_utc,first_seen_utc,ai_status,screenshot_data_url) VALUES(NULL,?,?,?,?,?,?,?,?)",
-            feedTitle, pageName, articleUrl, "Submitted for one-off analysis.", null, now, "pending", screenshotDataUrl);
-        Notice = screenshotDataUrl is null ? "Page added to your inbox and analysis queued. Follow its progress below." : "Screenshot added to your inbox. AI extraction and analysis are queued.";
+        var tlp = TlpLevels.IsValid(AdHocTlp) ? TlpLevels.Normalize(AdHocTlp) : TlpLevels.Clear;
+        database.Execute("INSERT INTO articles(feed_id,feed_title,title,url,summary,published_utc,first_seen_utc,ai_status,screenshot_data_url,tlp) VALUES(NULL,?,?,?,?,?,?,?,?,?)",
+            feedTitle, pageName, articleUrl, "Submitted for one-off analysis.", null, now, "pending", screenshotDataUrl, tlp);
+        Notice = screenshotDataUrl is null ? $"Page added to your inbox ({tlp}) and analysis queued. Follow its progress below." : $"Screenshot added to your inbox ({tlp}). AI extraction and analysis are queued.";
         return RedirectToPage();
     }
 

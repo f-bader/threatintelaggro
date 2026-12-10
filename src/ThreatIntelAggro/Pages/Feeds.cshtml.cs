@@ -13,6 +13,7 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
     [BindProperty] public string FeedUrl { get; set; } = "";
     [BindProperty] public int IntervalHours { get; set; } = 6;
     [BindProperty] public bool IocAutoApprove { get; set; }
+    [BindProperty] public string DefaultTlp { get; set; } = TlpLevels.Clear;
     [BindProperty] public string GitHubRepositoryUrl { get; set; } = "";
     [TempData] public string? Notice { get; set; }
     [BindProperty] public string OpmlText { get; set; } = "";
@@ -21,6 +22,7 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
     [BindProperty(SupportsGet = true)] public string Status { get; set; } = "all";
     [BindProperty(SupportsGet = true)] public string Cadence { get; set; } = "all";
     [BindProperty(SupportsGet = true)] public string IocApproval { get; set; } = "all";
+    [BindProperty(SupportsGet = true)] public string Tlp { get; set; } = "all";
     [BindProperty(SupportsGet = true)] public string Sort { get; set; } = "name";
     [BindProperty(SupportsGet = true)] public string Direction { get; set; } = "asc";
     public string DefaultFetchRoute => HomeFeedRoute.DefaultRoute(database);
@@ -76,9 +78,10 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
             ModelState.AddModelError("", "The Tailscale Exit Node is unavailable. Check the Tailscale sidecar and proxy."); NormalizeFilters(); Load(); return Page();
         }
         if (!new[] { 3, 6, 12, 24 }.Contains(IntervalHours)) IntervalHours = 6;
+        var tlp = TlpLevels.IsValid(DefaultTlp) ? TlpLevels.Normalize(DefaultTlp) : TlpLevels.Clear;
         try
         {
-            database.Execute("INSERT INTO feeds(title,url,interval_hours,enabled,ioc_auto_approve,created_utc,fetch_route) VALUES(?,?,?,?,?,?,?)", Title, uri.ToString(), IntervalHours, 1, IocAutoApprove, DateTimeOffset.UtcNow.ToString("O"), route);
+            database.Execute("INSERT INTO feeds(title,url,interval_hours,enabled,ioc_auto_approve,created_utc,fetch_route,tlp) VALUES(?,?,?,?,?,?,?,?)", Title, uri.ToString(), IntervalHours, 1, IocAutoApprove, DateTimeOffset.UtcNow.ToString("O"), route, tlp);
             Notice = "Feed added. Its first poll starts shortly.";
             return RedirectToCurrentView();
         }
@@ -108,12 +111,13 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
             return RedirectToCurrentView();
         }
         if (!new[] { 3, 6, 12, 24 }.Contains(IntervalHours)) IntervalHours = 6;
+        var tlp = TlpLevels.IsValid(DefaultTlp) ? TlpLevels.Normalize(DefaultTlp) : TlpLevels.Clear;
         var repository = new Uri(repositoryUrl).AbsolutePath.Trim('/');
         var title = $"GitHub · {repository}";
         try
         {
-            database.Execute("INSERT INTO feeds(title,url,interval_hours,enabled,ioc_auto_approve,source_type,created_utc,fetch_route) VALUES(?,?,?,?,0,'github',?,?)",
-                title, repositoryUrl, IntervalHours, 1, DateTimeOffset.UtcNow.ToString("O"), route);
+            database.Execute("INSERT INTO feeds(title,url,interval_hours,enabled,ioc_auto_approve,source_type,created_utc,fetch_route,tlp) VALUES(?,?,?,?,0,'github',?,?,?)",
+                title, repositoryUrl, IntervalHours, 1, DateTimeOffset.UtcNow.ToString("O"), route, tlp);
             Notice = "GitHub repository added. Its first advisory poll starts shortly.";
             return RedirectToCurrentView();
         }
@@ -180,10 +184,10 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
         Notice = "Feed status updated."; return RedirectToCurrentView();
     }
 
-    public async Task<IActionResult> OnPostEditAsync(long id, string title, int intervalHours, string? feedUrl, bool iocAutoApprove, CancellationToken cancellationToken, string? fetchRoute = null)
+    public async Task<IActionResult> OnPostEditAsync(long id, string title, int intervalHours, string? feedUrl, bool iocAutoApprove, CancellationToken cancellationToken, string? fetchRoute = null, string? tlp = null)
     {
         title = title.Trim();
-        var current = database.Query("SELECT url,source_type,fetch_route FROM feeds WHERE id=?", id).FirstOrDefault();
+        var current = database.Query("SELECT url,source_type,fetch_route,COALESCE(tlp,'TLP:CLEAR') AS tlp FROM feeds WHERE id=?", id).FirstOrDefault();
         var url = string.IsNullOrWhiteSpace(feedUrl) ? current?["url"] : feedUrl.Trim();
         var isGitHub = current?.GetValueOrDefault("source_type") == "github";
         if (isGitHub && TryNormalizeGitHubRepository(url ?? "", out var normalizedRepository)) url = normalizedRepository;
@@ -206,14 +210,15 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
             Notice = "The Tailscale Exit Node is unavailable. Check the Tailscale sidecar and proxy.";
             return RedirectToCurrentView();
         }
+        var targetTlp = TlpLevels.IsValid(tlp) ? TlpLevels.Normalize(tlp) : TlpLevels.Normalize(current?.GetValueOrDefault("tlp"));
         var targetUrl = isGitHub ? url! : uri!.ToString();
         var urlOrRouteChanged = !string.Equals(current?["url"], targetUrl, StringComparison.Ordinal) || !string.Equals(previousRoute, route, StringComparison.Ordinal);
         try
         {
             if (urlOrRouteChanged)
-                database.Execute("UPDATE feeds SET title=?,url=?,interval_hours=?,ioc_auto_approve=?,fetch_route=?,last_checked_utc=NULL WHERE id=?", title, targetUrl, intervalHours, iocAutoApprove, route, id);
+                database.Execute("UPDATE feeds SET title=?,url=?,interval_hours=?,ioc_auto_approve=?,fetch_route=?,tlp=?,last_checked_utc=NULL WHERE id=?", title, targetUrl, intervalHours, iocAutoApprove, route, targetTlp, id);
             else
-                database.Execute("UPDATE feeds SET title=?,url=?,interval_hours=?,ioc_auto_approve=?,fetch_route=? WHERE id=?", title, targetUrl, intervalHours, iocAutoApprove, route, id);
+                database.Execute("UPDATE feeds SET title=?,url=?,interval_hours=?,ioc_auto_approve=?,fetch_route=?,tlp=? WHERE id=?", title, targetUrl, intervalHours, iocAutoApprove, route, targetTlp, id);
         }
         catch (Exception e) when (e.Message.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase)) { Notice = "Another source already uses that feed URL."; return RedirectToCurrentView(); }
         database.Execute("UPDATE articles SET feed_title=? WHERE feed_id=?", title, id);
@@ -281,6 +286,7 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
         if (Cadence != "all") { conditions.Add("f.interval_hours=?"); args.Add(int.Parse(Cadence)); }
         if (IocApproval == "enabled") conditions.Add("f.ioc_auto_approve=1");
         else if (IocApproval == "disabled") conditions.Add("f.ioc_auto_approve=0");
+        if (Tlp != "all") { conditions.Add("COALESCE(f.tlp,'TLP:CLEAR')=?"); args.Add(Tlp); }
         if (!string.IsNullOrWhiteSpace(Search))
         {
             conditions.Add("(f.title LIKE ? ESCAPE '\\' OR f.url LIKE ? ESCAPE '\\')");
@@ -297,7 +303,7 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
             "status" => $"CASE WHEN f.last_error IS NOT NULL AND length(trim(f.last_error))>0 THEN 0 WHEN f.enabled=1 THEN 1 ELSE 2 END {direction},f.title COLLATE NOCASE ASC,f.id ASC",
             _ => $"f.title COLLATE NOCASE {direction},f.id ASC"
         };
-        Feeds = database.Query($"SELECT f.id,f.title,f.url,f.source_type,f.fetch_route,f.interval_hours,f.enabled,f.ioc_auto_approve,f.last_checked_utc,f.last_error,(SELECT COUNT(*) FROM articles a WHERE a.feed_id=f.id) AS article_count FROM feeds f {where} ORDER BY {ordering}", args.ToArray());
+        Feeds = database.Query($"SELECT f.id,f.title,f.url,f.source_type,f.fetch_route,COALESCE(f.tlp,'TLP:CLEAR') AS tlp,f.interval_hours,f.enabled,f.ioc_auto_approve,f.last_checked_utc,f.last_error,(SELECT COUNT(*) FROM articles a WHERE a.feed_id=f.id) AS article_count FROM feeds f {where} ORDER BY {ordering}", args.ToArray());
     }
 
     private void NormalizeFilters()
@@ -306,13 +312,14 @@ public class FeedsModel(AppDatabase database, FeedReader reader, ManualJobs? job
         if (Status is not ("all" or "unreachable" or "active" or "paused")) Status = "all";
         if (Cadence is not ("all" or "3" or "6" or "12" or "24")) Cadence = "all";
         if (IocApproval is not ("all" or "enabled" or "disabled")) IocApproval = "all";
+        Tlp = TlpLevels.IsValid(Tlp) ? TlpLevels.Normalize(Tlp) : "all";
         if (Sort is not ("name" or "cadence" or "articles" or "checked" or "status")) Sort = "name";
         if (Direction is not ("asc" or "desc")) Direction = "asc";
     }
 
     private static string EscapeLike(string value) => value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("%", "\\%", StringComparison.Ordinal).Replace("_", "\\_", StringComparison.Ordinal);
 
-    private IActionResult RedirectToCurrentView() => RedirectToPage("/Feeds", new { search = Search, status = Status, cadence = Cadence, iocApproval = IocApproval, sort = Sort, direction = Direction });
+    private IActionResult RedirectToCurrentView() => RedirectToPage("/Feeds", new { search = Search, status = Status, cadence = Cadence, iocApproval = IocApproval, tlp = Tlp, sort = Sort, direction = Direction });
 
     private static bool TryNormalizeGitHubRepository(string value, out string canonicalUrl)
     {

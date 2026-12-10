@@ -10,8 +10,9 @@ public sealed class GitHubAdvisoryReader(HttpClient client)
 {
     private static readonly TimeSpan InitialWindow = TimeSpan.FromDays(14);
 
-    public async Task<int> RefreshAsync(AppDatabase database, long feedId, string feedTitle, string repositoryUrl, CancellationToken cancellationToken)
+    public async Task<int> RefreshAsync(AppDatabase database, long feedId, string feedTitle, string repositoryUrl, CancellationToken cancellationToken, string? feedTlp = null)
     {
+        var normalizedTlp = TlpLevels.Normalize(feedTlp);
         if (!TryGetRepository(repositoryUrl, out var owner, out var repository))
             throw new InvalidOperationException("GitHub source URL is not a valid public repository URL.");
 
@@ -51,8 +52,8 @@ public sealed class GitHubAdvisoryReader(HttpClient client)
                 if (title.Length > 500) title = title[..500];
                 var articleUrl = $"https://github.com/{Uri.EscapeDataString(owner)}/{Uri.EscapeDataString(repository)}/security/advisories/{ghsa}";
                 var publishedText = published.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
-                added += database.Execute("INSERT OR IGNORE INTO articles(feed_id,feed_title,title,url,summary,published_utc,first_seen_utc) VALUES(?,?,?,?,?,?,?)",
-                    feedId, feedTitle, title, articleUrl, summary, publishedText, DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                added += database.Execute("INSERT OR IGNORE INTO articles(feed_id,feed_title,title,url,summary,published_utc,first_seen_utc,tlp) VALUES(?,?,?,?,?,?,?,?)",
+                    feedId, feedTitle, title, articleUrl, summary, publishedText, DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture), normalizedTlp);
             }
             if (reachedOlderAdvisory) break;
             requestUrl = NextLink(response.Headers);

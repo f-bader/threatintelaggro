@@ -59,7 +59,8 @@ public sealed class NotificationService(
     SafePublicFetcher fetcher,
     ILogger<NotificationService> logger,
     ISmtpNotificationTransport? smtpTransport = null,
-    HttpMessageHandler? privateWebhookHandler = null) : IDisposable
+    HttpMessageHandler? privateWebhookHandler = null,
+    TlpPolicyService? tlpPolicy = null) : IDisposable
 {
     private static readonly TimeSpan DeliveryTimeout = TimeSpan.FromSeconds(15);
     private const int RetainedTestRows = 50;
@@ -91,9 +92,13 @@ public sealed class NotificationService(
         if (activeChannels.Length == 0) return 0;
 
         var row = database.Query(
-            "SELECT id,title,feed_title,ai_status,category,analysis_json FROM articles WHERE id=?",
+            "SELECT id,title,feed_title,ai_status,category,analysis_json,COALESCE(tlp,'TLP:CLEAR') AS tlp FROM articles WHERE id=?",
             articleId).FirstOrDefault();
         if (row is null || !string.Equals(row["ai_status"], "analyzed", StringComparison.Ordinal))
+            return 0;
+
+        var policy = (tlpPolicy ?? new TlpPolicyService(database)).Read();
+        if (policy.BlocksOutboundNotification(row.GetValueOrDefault("tlp")))
             return 0;
 
         var isTimeCritical = string.Equals(
@@ -147,8 +152,12 @@ public sealed class NotificationService(
             .ToArray();
         if (activeChannels.Length == 0) return 0;
 
-        var row = database.Query("SELECT id,title FROM briefings WHERE id=?", briefingId).FirstOrDefault();
+        var row = database.Query("SELECT id,title,article_ids_json,article_snapshot_json FROM briefings WHERE id=?", briefingId).FirstOrDefault();
         if (row is null) return 0;
+
+        var policy = (tlpPolicy ?? new TlpPolicyService(database)).Read();
+        if (IsBriefingBlockedByTlp(row, policy))
+            return 0;
 
         var summary = NotificationFormatter.SingleLine(row["title"], 180);
         var triggersJson = JsonSerializer.Serialize(new[] { NotificationTriggers.Briefing });
@@ -309,6 +318,28 @@ public sealed class NotificationService(
     {
         try
         {
+            var policy = (tlpPolicy ?? new TlpPolicyService(database)).Read();
+            if (targetType == "article")
+            {
+                var articleTlp = database.Query("SELECT COALESCE(tlp,'TLP:CLEAR') AS tlp FROM articles WHERE id=?", targetId).FirstOrDefault()?.GetValueOrDefault("tlp");
+                if (articleTlp is not null && policy.BlocksOutboundNotification(articleTlp))
+                {
+                    var blocked = $"Blocked outbound notification by TLP policy ({TlpLevels.Normalize(articleTlp)} >= {policy.ExportBlockThreshold}).";
+                    MarkFailed(deliveryId, blocked);
+                    return new NotificationSendResult(false, blocked);
+                }
+            }
+            else if (targetType == "briefing")
+            {
+                var briefingRow = database.Query("SELECT article_ids_json,article_snapshot_json FROM briefings WHERE id=?", targetId).FirstOrDefault();
+                if (briefingRow is not null && IsBriefingBlockedByTlp(briefingRow, policy))
+                {
+                    var blocked = $"Blocked outbound briefing notification by TLP policy (>= {policy.ExportBlockThreshold}).";
+                    MarkFailed(deliveryId, blocked);
+                    return new NotificationSendResult(false, blocked);
+                }
+            }
+
             var payload = BuildPayload(targetType, targetId, triggers, channel, requestBaseUrl);
             if (payload is null)
             {
@@ -362,6 +393,29 @@ public sealed class NotificationService(
             MarkFailed(deliveryId, sanitized);
             return new NotificationSendResult(false, sanitized);
         }
+    }
+
+    private bool IsBriefingBlockedByTlp(Dictionary<string, string?> briefingRow, TlpPolicySettings policy)
+    {
+        if (!policy.BlockRestrictedNotifications || !TlpLevels.IsValid(policy.ExportBlockThreshold)) return false;
+        try
+        {
+            var snapshotArticles = JsonSerializer.Deserialize<BriefingArticle[]>(briefingRow.GetValueOrDefault("article_snapshot_json") ?? "[]") ?? [];
+            if (snapshotArticles.Any(a => policy.BlocksOutboundNotification(a.Tlp))) return true;
+        }
+        catch (JsonException) { }
+        try
+        {
+            var ids = (JsonSerializer.Deserialize<string[]>(briefingRow.GetValueOrDefault("article_ids_json") ?? "[]") ?? [])
+                .Select(x => long.TryParse(x, out var id) ? id : 0).Where(x => x > 0).ToArray();
+            if (ids.Length > 0)
+            {
+                var rows = database.Query($"SELECT COALESCE(tlp,'TLP:CLEAR') AS tlp FROM articles WHERE id IN ({string.Join(',', ids.Select(_ => "?"))})", ids.Cast<object?>().ToArray());
+                if (rows.Any(r => policy.BlocksOutboundNotification(r.GetValueOrDefault("tlp")))) return true;
+            }
+        }
+        catch (JsonException) { }
+        return false;
     }
 
     private void MarkFailed(long deliveryId, string error)
