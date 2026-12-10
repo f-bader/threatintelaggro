@@ -417,6 +417,7 @@ public sealed class NotificationTests
             Assert.Empty(discordDoc.RootElement.GetProperty("allowed_mentions").GetProperty("parse").EnumerateArray());
             var embed = discordDoc.RootElement.GetProperty("embeds")[0];
             Assert.Equal("https://aggro.example.org/briefings/7", embed.GetProperty("url").GetString());
+            Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", embed.GetProperty("timestamp").GetString()!);
             Assert.True(embed.GetProperty("description").GetString()!.Length <= NotificationPayload.MaxSummaryLength);
             Assert.Contains("hxxps://evil1[.]example/path", discordJson);
         }

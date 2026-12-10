@@ -120,7 +120,7 @@ public static class NotificationFormatter
             ["app"] = "Threat Intel Aggro",
             ["event"] = payload.EventName,
             ["kind"] = payload.Kind,
-            ["generatedUtc"] = payload.GeneratedUtc.ToString("O"),
+            ["generatedUtc"] = payload.GeneratedUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture),
             ["triggers"] = new JsonArray(payload.Triggers.Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()),
             ["headline"] = SingleLine(payload.Headline, NotificationPayload.MaxTitleLength),
             ["subheadline"] = payload.Subheadline,
@@ -428,7 +428,7 @@ public static class NotificationFormatter
             ["title"] = SingleLine(payload.Headline, NotificationPayload.MaxTitleLength),
             ["description"] = Truncate(payload.Summary, NotificationPayload.MaxSummaryLength),
             ["color"] = color,
-            ["timestamp"] = payload.GeneratedUtc.ToString("O"),
+            ["timestamp"] = payload.GeneratedUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture),
             ["footer"] = new JsonObject { ["text"] = "Threat Intel Aggro" }
         };
 
