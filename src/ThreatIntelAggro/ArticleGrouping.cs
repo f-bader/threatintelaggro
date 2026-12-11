@@ -264,7 +264,7 @@ public sealed partial class ArticleGroupingService(AppDatabase database)
         (string Key, string Label)[] Campaigns, string[] References);
 }
 
-public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingService groups, AiArticleGroupNameGenerator names, ILogger<ArticleGroupingWorker> log, ArticleGroupingAiReviewer? aiReviewer = null) : BackgroundService
+public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingService groups, AiArticleGroupNameGenerator names, ILogger<ArticleGroupingWorker> log, ArticleGroupingAiReviewer? aiReviewer = null, AiUsageService? usageService = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -275,6 +275,12 @@ public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingS
             {
                 if (database.ScalarInt("SELECT COUNT(*) FROM article_group_state WHERE revision<>completed_revision OR algorithm_version<>?", ArticleGroupingService.AlgorithmVersion) == 0) continue;
                 var candidates = groups.Reconcile();
+                var budget = (usageService ?? new AiUsageService(database)).GetBudgetStatus();
+                if (budget.IsPaused)
+                {
+                    log.LogDebug("Article grouping AI steps paused by budget cap: {Reason}", budget.SummaryText);
+                    continue;
+                }
                 if (aiReviewer is not null && ArticleGroupingAiSettings.Read(database).Enabled)
                 {
                     var rows = database.Query($"SELECT {ArticleGroupingService.ArticleColumns} FROM articles");
@@ -398,6 +404,11 @@ public sealed class AiArticleGroupNameGenerator(AiStageRunner runner, AiModelSet
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (AiBudgetPausedException exception)
+            {
+                log.LogInformation("Article group naming paused by AI budget cap; deterministic labels will be used. {Reason}", exception.Message);
+                break;
+            }
             catch (Exception exception) when (exception is HttpRequestException or JsonException or InvalidOperationException or KeyNotFoundException or InvalidCastException)
             {
                 log.LogWarning("Article group names were not generated; deterministic labels will be used. {Reason}", exception.Message);
