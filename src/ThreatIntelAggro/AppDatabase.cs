@@ -267,6 +267,7 @@ public sealed class AppDatabase : IDisposable
                 INSERT OR IGNORE INTO app_settings(key,value) VALUES('ad_hoc_summary_backfill_v1','true');
                 """);
             Exec("""
+                SAVEPOINT ai_usage_backfill_sp;
                 INSERT INTO ai_usage_events(
                     occurred_utc,stage_key,stage_category,provider,requested_model,actual_model,
                     input_tokens,output_tokens,total_tokens,estimated_cost_usd,pricing_matched,
@@ -305,8 +306,9 @@ public sealed class AppDatabase : IDisposable
                     AND r.status='completed'
                     AND (r.input_tokens IS NOT NULL OR r.output_tokens IS NOT NULL);
                 INSERT OR IGNORE INTO app_settings(key,value) VALUES('ai_usage_backfill_v1','true');
+                RELEASE SAVEPOINT ai_usage_backfill_sp;
                 """);
-            Exec("UPDATE articles SET ai_status='pending',ai_error=NULL WHERE ai_status='analyzing'");
+            Exec("UPDATE articles SET ai_status='pending',ai_error=NULL,ai_manual_override=0 WHERE ai_status='analyzing'");
         }
     }
 

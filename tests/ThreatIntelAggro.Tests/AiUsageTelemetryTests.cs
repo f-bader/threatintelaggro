@@ -372,6 +372,149 @@ public sealed class AiUsageTelemetryTests
         Assert.All(result, g => Assert.Null(g.GeneratedLabel));
     }
 
+    [Fact]
+    public void Subcent_spend_cap_rounding_any_provider_override_and_comma_decimal_validation_behave_safely()
+    {
+        using var fixture = TelemetryFixture.Create();
+        var db = fixture.Database;
+
+        // Config value below $0.0001 rounds to 0 and becomes null (no cap), never a permanent $0.00 pause
+        var subcentConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OpenAI:ApiKey"] = "sk-test",
+                ["AI:Budget:DailyCostCapUsd"] = "0.00001"
+            })
+            .Build();
+        var usage = new AiUsageService(db, subcentConfig);
+        Assert.Null(usage.ReadBudgetSettings().DailyCostCapUsd);
+        Assert.False(usage.GetBudgetStatus().IsPaused);
+
+        // SaveBudgetSettings rejects positive caps below $0.0001
+        Assert.Throws<ArgumentException>(() => usage.SaveBudgetSettings(new AiBudgetSettings(DailyCostCapUsd: 0.00001m)));
+        Assert.Throws<ArgumentException>(() => usage.SaveBudgetSettings(new AiBudgetSettings(DailyTokenCap: -1)));
+
+        // Custom "Any provider" override takes precedence over built-in OpenAI defaults
+        usage.SaveCustomPrice("", "gpt-4.1", 10.00m, 20.00m);
+        var quote = usage.Quote(AiProviderIds.OpenAI, "gpt-4.1", 1_000_000, 0);
+        Assert.Equal(10.00m, quote.EstimatedCostUsd);
+
+        // Settings rejects comma decimals cleanly instead of parsing "1,50" as 150
+        var settings = new SettingsModel(
+            db,
+            new AiModelSettingsService(db, subcentConfig),
+            AiTestWiring.Registry(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)), subcentConfig),
+            new BriefingService(db, new NoopWriter()),
+            configuration: subcentConfig,
+            aiUsage: usage)
+        {
+            PageContext = new()
+        };
+        settings.DailyCostCapInput = "1,50";
+        Assert.IsType<PageResult>(settings.OnPostSaveAiBudget());
+        Assert.Contains("valid non-negative USD", settings.Notice);
+        Assert.Null(usage.ReadBudgetSettings().DailyCostCapUsd);
+
+        settings.PriceProviderInput = "";
+        settings.PriceModelInput = "custom-model";
+        settings.PriceInputPerMillionInput = "1,50";
+        settings.PriceOutputPerMillionInput = "2.00";
+        Assert.IsType<PageResult>(settings.OnPostSaveModelPrice());
+        Assert.Contains("valid numeric USD rates", settings.Notice);
+    }
+
+    [Fact]
+    public async Task Mid_article_budget_pause_preserves_cached_stages_and_resumes_when_cap_lifts()
+    {
+        using var fixture = TelemetryFixture.Create();
+        var db = fixture.Database;
+        var config = OpenAiConfig();
+        new AiModelSettingsService(db, config).Save(new AiModelSettings(Model: "gpt-4.1", Effort: "low"));
+
+        var usage = new AiUsageService(db, config);
+        usage.SaveBudgetSettings(new AiBudgetSettings(DailyTokenCap: 500));
+
+        db.Execute("INSERT INTO articles(id,feed_title,title,url,first_seen_utc,content_text,ai_status) VALUES(1,'Unit 42','Mid-pause report','https://example.org/mid',?,'Fixture article body with evil-c2.example', 'pending')",
+            DateTimeOffset.UtcNow.ToString("O"));
+
+        var researchCalls = 0;
+        var articleCalls = 0;
+        var handler = new StubHandler(request =>
+        {
+            if (request.RequestUri!.AbsoluteUri.Contains("mcp.xdrinternals.com", StringComparison.OrdinalIgnoreCase))
+                return JsonResponse("""{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"valid\":true,\"diagnostics\":[]}"}]}}""");
+            var body = request.Content is null ? "" : request.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            if (body.Contains("related_sources", StringComparison.Ordinal))
+            {
+                researchCalls++;
+                // Pushes daily tokens to 600 >= 500 cap before article-analysis runs
+                return JsonResponse(OpenAiCompleted("gpt-4.1", ResearchJson, 500, 100));
+            }
+            if (body.Contains("drafts_generated", StringComparison.Ordinal))
+                return JsonResponse(OpenAiCompleted("gpt-4.1", """{"schema_version":"1.1","outcome":"no_supported_detection","reason":"None","detections":[],"coverage":[]}""", 50, 50));
+            articleCalls++;
+            return JsonResponse(OpenAiCompleted("gpt-4.1", ArticleJson, 100, 50));
+        });
+
+        var runner = new AiStageRunner(AiTestWiring.Registry(handler, config), db, NullLogger<AiStageRunner>.Instance, usageService: usage);
+        var analysis = new AnalysisService(new HttpClient(handler), new SafePublicFetcher(handler), db, config, NullLogger<AnalysisService>.Instance, new AiModelSettingsService(db, config), runner, usageService: usage);
+
+        // First run completes research, hits cap at article-analysis, resets cleanly to pending
+        Assert.False(await analysis.AnalyzeOneAsync());
+        Assert.Equal(1, researchCalls);
+        Assert.Equal(0, articleCalls);
+        Assert.Equal("pending", db.Query("SELECT ai_status FROM articles WHERE id=1").Single()["ai_status"]);
+        Assert.Equal(0, db.ScalarInt("SELECT COUNT(*) FROM analysis_diagnostics"));
+
+        // Lifting the cap resumes from cached research without calling research again
+        usage.SaveBudgetSettings(new AiBudgetSettings(DailyTokenCap: 5000));
+        Assert.True(await analysis.AnalyzeOneAsync());
+        Assert.Equal(1, researchCalls);
+        Assert.Equal(1, articleCalls);
+        Assert.Equal("analyzed", db.Query("SELECT ai_status FROM articles WHERE id=1").Single()["ai_status"]);
+    }
+
+    [Fact]
+    public async Task Grouping_ai_reviewer_pauses_cleanly_under_budget_cap_and_telemetry_respects_utc_windows()
+    {
+        using var fixture = TelemetryFixture.Create();
+        var db = fixture.Database;
+        var config = OpenAiConfig();
+        new AiModelSettingsService(db, config).Save(new AiModelSettings(Model: "gpt-4.1", Effort: "low"));
+        ArticleGroupingAiSettings.Save(db, enabled: true, budget: 5);
+
+        var usage = new AiUsageService(db, config);
+        var now = new DateTimeOffset(2026, 12, 11, 12, 0, 0, TimeSpan.Zero);
+        usage.RecordEvent("research", AiProviderIds.OpenAI, "gpt-4.1", "gpt-4.1", 100, 50, occurredUtc: now.AddDays(-5));
+        usage.RecordEvent("article-analysis", AiProviderIds.OpenAI, "gpt-4.1", "gpt-4.1", 300, 200, occurredUtc: now);
+
+        var todayTelemetry = usage.GetTelemetry("today", 30, now);
+        Assert.Equal(500, todayTelemetry.Period.TotalTokens);
+        Assert.Equal(650, todayTelemetry.Month.TotalTokens);
+
+        var windowTelemetry = usage.GetTelemetry("window", 7, now);
+        Assert.Equal(650, windowTelemetry.Period.TotalTokens);
+
+        usage.SaveBudgetSettings(new AiBudgetSettings(DailyTokenCap: 100));
+        usage.RecordEvent("research", AiProviderIds.OpenAI, "gpt-4.1", "gpt-4.1", 100, 0);
+
+        const string articleA = """{"vendors":[{"name":"Acme"}],"industries":[],"threat_actors":[],"vulnerabilities":[],"campaigns":[{"name":"Op Alpha"}],"summary":{"overview":"Alpha"},"iocs":[],"references":[{"source_id":"src_article","url":"https://vendor.example/advisory-1","title":"Advisory 1","kind":"related_report","inspection_status":"fetched","relevance":"shared"}]}""";
+        db.Execute("INSERT INTO articles(id,feed_title,title,url,published_utc,first_seen_utc,ai_status,analysis_json,evidence_verified) VALUES(1,'Feed A','Report A','https://a.example/1',?,?, 'analyzed', ?, 1)",
+            DateTimeOffset.UtcNow.ToString("O"), DateTimeOffset.UtcNow.ToString("O"), articleA);
+        db.Execute("INSERT INTO articles(id,feed_title,title,url,published_utc,first_seen_utc,ai_status,analysis_json,evidence_verified) VALUES(2,'Feed B','Report B','https://b.example/2',?,?, 'analyzed', ?, 1)",
+            DateTimeOffset.UtcNow.ToString("O"), DateTimeOffset.UtcNow.ToString("O"), articleA);
+
+        var aiCalls = 0;
+        var handler = new StubHandler(_ => { aiCalls++; return JsonResponse(OpenAiCompleted("gpt-4.1", "{}", 10, 10)); });
+        var runner = new AiStageRunner(AiTestWiring.Registry(handler, config), db, NullLogger<AiStageRunner>.Instance, usageService: usage);
+        var reviewer = new ArticleGroupingAiReviewer(db, runner, NullLogger<ArticleGroupingAiReviewer>.Instance, new AiModelSettingsService(db, config));
+
+        var rows = db.Query($"SELECT {ArticleGroupingService.ArticleColumns} FROM articles");
+        var accepted = await reviewer.ReviewCandidatesAsync(rows, [], CancellationToken.None);
+        Assert.Equal(0, accepted);
+        Assert.Equal(0, aiCalls);
+    }
+
     private static IConfiguration OpenAiConfig() => new ConfigurationBuilder()
         .AddInMemoryCollection(new Dictionary<string, string?> { ["OpenAI:ApiKey"] = "sk-test" })
         .Build();

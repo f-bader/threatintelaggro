@@ -266,6 +266,8 @@ public sealed partial class ArticleGroupingService(AppDatabase database)
 
 public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingService groups, AiArticleGroupNameGenerator names, ILogger<ArticleGroupingWorker> log, ArticleGroupingAiReviewer? aiReviewer = null, AiUsageService? usageService = null) : BackgroundService
 {
+    private const string PendingAiAfterPauseKey = "grouping_ai_pending_after_pause";
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
@@ -273,14 +275,23 @@ public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingS
         {
             try
             {
-                if (database.ScalarInt("SELECT COUNT(*) FROM article_group_state WHERE revision<>completed_revision OR algorithm_version<>?", ArticleGroupingService.AlgorithmVersion) == 0) continue;
-                var candidates = groups.Reconcile();
+                var needsReconcile = database.ScalarInt("SELECT COUNT(*) FROM article_group_state WHERE revision<>completed_revision OR algorithm_version<>?", ArticleGroupingService.AlgorithmVersion) > 0;
+                var pendingAfterPause = IocExclusionSettings.Get(database, PendingAiAfterPauseKey) == "true";
+                if (!needsReconcile && !pendingAfterPause) continue;
+
                 var budget = (usageService ?? new AiUsageService(database)).GetBudgetStatus();
                 if (budget.IsPaused)
                 {
+                    if (needsReconcile)
+                    {
+                        groups.Reconcile();
+                        IocExclusionSettings.Set(database, PendingAiAfterPauseKey, "true");
+                    }
                     log.LogDebug("Article grouping AI steps paused by budget cap: {Reason}", budget.SummaryText);
                     continue;
                 }
+
+                var candidates = groups.Reconcile();
                 if (aiReviewer is not null && ArticleGroupingAiSettings.Read(database).Enabled)
                 {
                     var rows = database.Query($"SELECT {ArticleGroupingService.ArticleColumns} FROM articles");
@@ -298,6 +309,8 @@ public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingS
                         remaining.RemoveRange(0, batch.Length);
                     }
                 }
+                if (pendingAfterPause)
+                    IocExclusionSettings.Set(database, PendingAiAfterPauseKey, "false");
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex) { log.LogError(ex, "Article grouping reconciliation failed; it will be retried."); }

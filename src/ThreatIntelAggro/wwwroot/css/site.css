@@ -1332,6 +1332,7 @@ h2 { margin: 3px 0 0; color: #dbe2e9; font: 700 16px var(--sans); letter-spacing
 .ai-telemetry-head { margin: 0 -17px; }
 .ai-telemetry-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ai-telemetry-controls a.insight-switch-btn { display: inline-flex; align-items: center; text-decoration: none; }
+.ai-telemetry-controls .small-action { height: 32px; min-height: 32px; }
 .ai-telemetry-summary-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; padding: 14px 0 12px; }
 .ai-telemetry-card { min-width: 0; padding: 12px 14px; border: 1px solid #293640; background: #0b1117; display: grid; align-content: start; gap: 6px; }
 .ai-telemetry-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

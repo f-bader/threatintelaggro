@@ -630,7 +630,7 @@
         <div class="ai-cap-note">Daily token cap: @Model.AiTelemetry.Today.TotalTokens.ToString("N0") / @dtc.ToString("N0") (@pct%)</div>
         <div class="metric-bar"><i style="width:@pct%"></i></div>
       }
-      else if (Model.AiTelemetry.Budget.DailyCostCapUsd is { } dcc)
+      @if (Model.AiTelemetry.Budget.DailyCostCapUsd is { } dcc)
       {
         var pct = InsightsModel.CapPercent(Model.AiTelemetry.Today.EstimatedCostUsd, dcc);
         <div class="ai-cap-note">Daily spend cap: @InsightsModel.FormatCostEstimate(Model.AiTelemetry.Today.EstimatedCostUsd) / @InsightsModel.FormatCostEstimate(dcc) est. (@pct%)</div>
@@ -651,7 +651,7 @@
         <div class="ai-cap-note">Monthly token cap: @Model.AiTelemetry.Month.TotalTokens.ToString("N0") / @mtc.ToString("N0") (@pct%)</div>
         <div class="metric-bar"><i style="width:@pct%"></i></div>
       }
-      else if (Model.AiTelemetry.Budget.MonthlyCostCapUsd is { } mcc)
+      @if (Model.AiTelemetry.Budget.MonthlyCostCapUsd is { } mcc)
       {
         var pct = InsightsModel.CapPercent(Model.AiTelemetry.Month.EstimatedCostUsd, mcc);
         <div class="ai-cap-note">Monthly spend cap: @InsightsModel.FormatCostEstimate(Model.AiTelemetry.Month.EstimatedCostUsd) / @InsightsModel.FormatCostEstimate(mcc) est. (@pct%)</div>

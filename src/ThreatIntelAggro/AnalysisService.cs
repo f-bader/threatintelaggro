@@ -76,11 +76,11 @@ public sealed class AnalysisService(HttpClient http, SafePublicFetcher fetcher, 
                 {
                     var holdReason = _tlp.ResolveStage(runSettings, runner.Providers, "article-analysis", articleTlp).BlockReason
                         ?? $"Held for manual review: {articleTlp} meets or exceeds the cloud AI restriction threshold ({policySettings.AiBlockThreshold}).";
-                    db.Execute("UPDATE articles SET ai_status='held',ai_error=? WHERE id=?", holdReason, id);
+                    db.Execute("UPDATE articles SET ai_status='held',ai_error=?,ai_manual_override=0 WHERE id=?", holdReason, id);
                 }
                 else
                 {
-                    db.Execute("UPDATE articles SET ai_status='failed',ai_error=? WHERE id=?", "AI model settings are incomplete. Choose a model and reasoning effort in Settings, then retry analysis.", id);
+                    db.Execute("UPDATE articles SET ai_status='failed',ai_error=?,ai_manual_override=0 WHERE id=?", "AI model settings are incomplete. Choose a model and reasoning effort in Settings, then retry analysis.", id);
                 }
                 return false;
             }
@@ -91,7 +91,7 @@ public sealed class AnalysisService(HttpClient http, SafePublicFetcher fetcher, 
                 {
                     db.Execute("DELETE FROM article_ai_config WHERE article_id=?", id);
                     db.Execute("DELETE FROM analysis_responses WHERE article_id=?", id);
-                    db.Execute("UPDATE articles SET ai_status=?,ai_error=? WHERE id=?", failure.Held ? "held" : "failed", failure.Message, id);
+                    db.Execute("UPDATE articles SET ai_status=?,ai_error=?,ai_manual_override=0 WHERE id=?", failure.Held ? "held" : "failed", failure.Message, id);
                 });
                 return false;
             }

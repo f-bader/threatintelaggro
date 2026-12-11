@@ -292,12 +292,12 @@
         <input asp-for="MonthlyTokenCapInput" type="number" min="0" step="1" placeholder="Unlimited" />
         <small>Total tokens per UTC month (0 or blank = unlimited).</small>
       </label>
-      <label>Daily estimated spend cap (USD)
-        <input asp-for="DailyCostCapInput" type="number" min="0" step="0.01" placeholder="Unlimited" />
+      <label>Daily spend cap (USD)
+        <input asp-for="DailyCostCapInput" type="number" min="0" step="0.0001" placeholder="Unlimited" />
         <small>Estimated USD per UTC day from the model price table.</small>
       </label>
-      <label>Monthly estimated spend cap (USD)
-        <input asp-for="MonthlyCostCapInput" type="number" min="0" step="0.01" placeholder="Unlimited" />
+      <label>Monthly spend cap (USD)
+        <input asp-for="MonthlyCostCapInput" type="number" min="0" step="0.0001" placeholder="Unlimited" />
         <small>Estimated USD per UTC month from the model price table.</small>
       </label>
     </div>

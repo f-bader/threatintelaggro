@@ -292,15 +292,8 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
         AiModelPrice? matched = null;
         if (trimmedModel.Length > 0)
         {
-            matched =
-                table.FirstOrDefault(p => p.Provider == effectiveProvider && string.Equals(p.ModelPattern, trimmedModel, StringComparison.OrdinalIgnoreCase))
-                ?? table.FirstOrDefault(p => p.Provider == "" && string.Equals(p.ModelPattern, trimmedModel, StringComparison.OrdinalIgnoreCase))
-                ?? table.Where(p => p.Provider == effectiveProvider && MatchesModelPrefix(trimmedModel, p.ModelPattern))
-                    .OrderByDescending(p => p.ModelPattern.Length)
-                    .FirstOrDefault()
-                ?? table.Where(p => p.Provider == "" && MatchesModelPrefix(trimmedModel, p.ModelPattern))
-                    .OrderByDescending(p => p.ModelPattern.Length)
-                    .FirstOrDefault();
+            matched = FindBestMatch(table.Where(p => !p.IsDefault), effectiveProvider, trimmedModel)
+                ?? FindBestMatch(table.Where(p => p.IsDefault), effectiveProvider, trimmedModel);
         }
 
         if (matched is not null)
@@ -348,6 +341,8 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
             throw new ArgumentException("Token caps cannot be negative. Leave blank or enter 0 to disable a cap.", nameof(settings));
         if (settings.DailyCostCapUsd is < 0m || settings.MonthlyCostCapUsd is < 0m)
             throw new ArgumentException("Spend caps cannot be negative. Leave blank or enter 0 to disable a cap.", nameof(settings));
+        if (settings.DailyCostCapUsd is > 0m and < 0.0001m || settings.MonthlyCostCapUsd is > 0m and < 0.0001m)
+            throw new ArgumentException("Spend caps must be at least $0.0001 (or leave blank / enter 0 to disable).", nameof(settings));
 
         var normalized = NormalizeBudget(settings);
         lock (_gate)
@@ -435,6 +430,10 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
     {
         var now = (nowUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
         var budget = ReadBudgetSettings();
+        if (!budget.HasAnyCap)
+        {
+            return new AiBudgetStatus(false, false, now, 0, null, 0, null, 0m, null, 0m, null, []);
+        }
         var dayStart = new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, TimeSpan.Zero);
         var dayEnd = dayStart.AddDays(1);
         var monthStart = new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, TimeSpan.Zero);
@@ -472,13 +471,13 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
 
         var triggered = new List<string>();
         if (budget.DailyTokenCap is { } dtc && dailyTokens >= dtc)
-            triggered.Add($"Daily token cap reached ({dailyTokens:N0} / {dtc:N0} tokens)");
+            triggered.Add(string.Create(CultureInfo.InvariantCulture, $"Daily token cap reached ({dailyTokens:N0} / {dtc:N0} tokens)"));
         if (budget.MonthlyTokenCap is { } mtc && monthlyTokens >= mtc)
-            triggered.Add($"Monthly token cap reached ({monthlyTokens:N0} / {mtc:N0} tokens)");
+            triggered.Add(string.Create(CultureInfo.InvariantCulture, $"Monthly token cap reached ({monthlyTokens:N0} / {mtc:N0} tokens)"));
         if (budget.DailyCostCapUsd is { } dcc && dailyCost >= dcc)
-            triggered.Add($"Daily estimated spend cap reached (${dailyCost:0.00} / ${dcc:0.00})");
+            triggered.Add($"Daily estimated spend cap reached ({FormatSpend(dailyCost)} / {FormatSpend(dcc)})");
         if (budget.MonthlyCostCapUsd is { } mcc && monthlyCost >= mcc)
-            triggered.Add($"Monthly estimated spend cap reached (${monthlyCost:0.00} / ${mcc:0.00})");
+            triggered.Add($"Monthly estimated spend cap reached ({FormatSpend(monthlyCost)} / {FormatSpend(mcc)})");
 
         return new AiBudgetStatus(
             budget.HasAnyCap,
@@ -654,12 +653,32 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
             if (!AiModelSettings.IsValidModel(model.Trim())) continue;
             var provider = NormalizeProviderKey(child["Provider"]);
             if (provider.Length > 0 && !AiModelSettings.IsKnownProvider(provider)) continue;
-            var input = ParseNullableDecimal(child["InputPerMillionUsd"]) ?? 0m;
-            var output = ParseNullableDecimal(child["OutputPerMillionUsd"]) ?? 0m;
+            var input = ParseConfigDecimalOrZero(child["InputPerMillionUsd"]);
+            var output = ParseConfigDecimalOrZero(child["OutputPerMillionUsd"]);
             if (input < 0m || output < 0m) continue;
             yield return new AiModelPrice(provider, model.Trim(), input, output, IsDefault: true, child["Note"] ?? "Configured price");
         }
     }
+
+    private static AiModelPrice? FindBestMatch(IEnumerable<AiModelPrice> candidates, string effectiveProvider, string trimmedModel)
+    {
+        var list = candidates as IReadOnlyList<AiModelPrice> ?? candidates.ToArray();
+        return list.FirstOrDefault(p => p.Provider == effectiveProvider && string.Equals(p.ModelPattern, trimmedModel, StringComparison.OrdinalIgnoreCase))
+            ?? list.FirstOrDefault(p => p.Provider == "" && string.Equals(p.ModelPattern, trimmedModel, StringComparison.OrdinalIgnoreCase))
+            ?? list.Where(p => p.Provider == effectiveProvider && MatchesModelPrefix(trimmedModel, p.ModelPattern))
+                .OrderByDescending(p => p.ModelPattern.Length)
+                .FirstOrDefault()
+            ?? list.Where(p => p.Provider == "" && MatchesModelPrefix(trimmedModel, p.ModelPattern))
+                .OrderByDescending(p => p.ModelPattern.Length)
+                .FirstOrDefault();
+    }
+
+    private static string FormatSpend(decimal usd) => usd switch
+    {
+        <= 0m => "$0.00",
+        < 0.01m => string.Create(CultureInfo.InvariantCulture, $"${usd:0.0000}"),
+        _ => string.Create(CultureInfo.InvariantCulture, $"${usd:0.00}")
+    };
 
     private static AiModelPrice NormalizePrice(AiModelPrice price) => price with
     {
@@ -680,15 +699,23 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
         return next is '-' or '.' or ':' or '/';
     }
 
-    private static AiBudgetSettings NormalizeBudget(AiBudgetSettings settings) => new(
-        settings.DailyTokenCap is > 0 ? settings.DailyTokenCap : null,
-        settings.MonthlyTokenCap is > 0 ? settings.MonthlyTokenCap : null,
-        settings.DailyCostCapUsd is > 0m ? decimal.Round(settings.DailyCostCapUsd.Value, 4) : null,
-        settings.MonthlyCostCapUsd is > 0m ? decimal.Round(settings.MonthlyCostCapUsd.Value, 4) : null);
+    private static AiBudgetSettings NormalizeBudget(AiBudgetSettings settings)
+    {
+        var dailyCost = settings.DailyCostCapUsd is { } d ? decimal.Round(d, 4) : (decimal?)null;
+        var monthlyCost = settings.MonthlyCostCapUsd is { } m ? decimal.Round(m, 4) : (decimal?)null;
+        return new(
+            settings.DailyTokenCap is > 0 ? settings.DailyTokenCap : null,
+            settings.MonthlyTokenCap is > 0 ? settings.MonthlyTokenCap : null,
+            dailyCost is > 0m ? dailyCost : null,
+            monthlyCost is > 0m ? monthlyCost : null);
+    }
 
     private static long ParseLong(string? value) => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
     private static long? ParseNullableLong(string? value) => long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0 ? parsed : null;
-    private static decimal? ParseNullableDecimal(string? value) => decimal.TryParse(value, NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed) && parsed > 0m ? parsed : null;
+    private static decimal? ParseNullableDecimal(string? value) => decimal.TryParse(value, NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite, CultureInfo.InvariantCulture, out var parsed) && parsed > 0m ? parsed : null;
+    private static decimal ParseConfigDecimalOrZero(string? value) => string.IsNullOrWhiteSpace(value)
+        ? 0m
+        : decimal.TryParse(value, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite, CultureInfo.InvariantCulture, out var parsed) ? parsed : -1m;
 
     private sealed class MutableUsage(string key = "", string label = "", string? subtitle = null)
     {

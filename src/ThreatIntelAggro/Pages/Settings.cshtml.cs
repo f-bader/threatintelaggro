@@ -313,8 +313,12 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
 
     public IActionResult OnPostSaveModelPrice()
     {
-        if (!decimal.TryParse((PriceInputPerMillionInput ?? "").Trim(), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var inputRate) ||
-            !decimal.TryParse((PriceOutputPerMillionInput ?? "").Trim(), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var outputRate))
+        const System.Globalization.NumberStyles DecimalStyle =
+            System.Globalization.NumberStyles.AllowDecimalPoint |
+            System.Globalization.NumberStyles.AllowLeadingWhite |
+            System.Globalization.NumberStyles.AllowTrailingWhite;
+        if (!decimal.TryParse((PriceInputPerMillionInput ?? "").Trim(), DecimalStyle, System.Globalization.CultureInfo.InvariantCulture, out var inputRate) ||
+            !decimal.TryParse((PriceOutputPerMillionInput ?? "").Trim(), DecimalStyle, System.Globalization.CultureInfo.InvariantCulture, out var outputRate))
         {
             Notice = "Enter valid numeric USD rates per 1M input and output tokens.";
             Load();
@@ -355,7 +359,11 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     {
         value = null;
         if (string.IsNullOrWhiteSpace(raw)) return true;
-        if (!decimal.TryParse(raw.Trim(), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var parsed) || parsed < 0m)
+        const System.Globalization.NumberStyles DecimalStyle =
+            System.Globalization.NumberStyles.AllowDecimalPoint |
+            System.Globalization.NumberStyles.AllowLeadingWhite |
+            System.Globalization.NumberStyles.AllowTrailingWhite;
+        if (!decimal.TryParse(raw.Trim(), DecimalStyle, System.Globalization.CultureInfo.InvariantCulture, out var parsed) || parsed < 0m)
             return false;
         value = parsed == 0m ? null : parsed;
         return true;
