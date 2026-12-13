@@ -477,7 +477,7 @@ public sealed class NotificationService(
             var cappedIocs = PrioritizeIocs(allIocs).Take(NotificationPayload.MaxIocs).ToArray();
 
             var sourceUrl = BriefingExport.PublicLink(row["url"]) is { } parsedSource &&
-                            !string.Equals(parsedSource.Host, "screenshot.invalid", StringComparison.OrdinalIgnoreCase)
+                            !AdHocDocumentParser.IsSyntheticUrl(parsedSource.AbsoluteUri)
                 ? parsedSource.AbsoluteUri
                 : null;
             var appUrl = baseUrl is null
