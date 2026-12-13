@@ -56,7 +56,8 @@ public sealed record AiModelPrice(
     decimal InputPerMillionUsd,
     decimal OutputPerMillionUsd,
     bool IsDefault = false,
-    string Note = "");
+    string Note = "",
+    bool IsBuiltIn = false);
 
 public sealed record AiPricingQuote(
     decimal EstimatedCostUsd,
@@ -174,17 +175,17 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
 
     private static readonly AiModelPrice[] BuiltInDefaultPrices =
     [
-        new(AiProviderIds.OpenAI, "gpt-5", 1.25m, 10.00m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "gpt-5-mini", 0.25m, 2.00m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "gpt-5-nano", 0.05m, 0.40m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "gpt-4.1", 2.00m, 8.00m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "gpt-4.1-mini", 0.40m, 1.60m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "gpt-4.1-nano", 0.10m, 0.40m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "gpt-4o", 2.50m, 10.00m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "gpt-4o-mini", 0.15m, 0.60m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "o3", 2.00m, 8.00m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "o3-mini", 1.10m, 4.40m, true, "Built-in estimate"),
-        new(AiProviderIds.OpenAI, "o4-mini", 1.10m, 4.40m, true, "Built-in estimate")
+        new(AiProviderIds.OpenAI, "gpt-5", 1.25m, 10.00m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "gpt-5-mini", 0.25m, 2.00m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "gpt-5-nano", 0.05m, 0.40m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "gpt-4.1", 2.00m, 8.00m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "gpt-4.1-mini", 0.40m, 1.60m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "gpt-4.1-nano", 0.10m, 0.40m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "gpt-4o", 2.50m, 10.00m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "gpt-4o-mini", 0.15m, 0.60m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "o3", 2.00m, 8.00m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "o3-mini", 1.10m, 4.40m, true, "Built-in estimate", true),
+        new(AiProviderIds.OpenAI, "o4-mini", 1.10m, 4.40m, true, "Built-in estimate", true)
     ];
 
     public IReadOnlyList<AiModelPrice> ReadCustomPrices()
@@ -293,7 +294,8 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
         if (trimmedModel.Length > 0)
         {
             matched = FindBestMatch(table.Where(p => !p.IsDefault), effectiveProvider, trimmedModel)
-                ?? FindBestMatch(table.Where(p => p.IsDefault), effectiveProvider, trimmedModel);
+                ?? FindBestMatch(table.Where(p => p.IsDefault && !p.IsBuiltIn), effectiveProvider, trimmedModel)
+                ?? FindBestMatch(table.Where(p => p.IsBuiltIn), effectiveProvider, trimmedModel);
         }
 
         if (matched is not null)
@@ -469,6 +471,20 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
             }
         }
 
+        return EvaluateBudgetStatus(budget, now, dailyTokens, monthlyTokens, dailyCost, monthlyCost);
+    }
+
+    private static AiBudgetStatus EvaluateBudgetStatus(
+        AiBudgetSettings budget,
+        DateTimeOffset now,
+        long dailyTokens,
+        long monthlyTokens,
+        decimal dailyCost,
+        decimal monthlyCost)
+    {
+        if (!budget.HasAnyCap)
+            return new AiBudgetStatus(false, false, now, 0, null, 0, null, 0m, null, 0m, null, []);
+
         var triggered = new List<string>();
         if (budget.DailyTokenCap is { } dtc && dailyTokens >= dtc)
             triggered.Add(string.Create(CultureInfo.InvariantCulture, $"Daily token cap reached ({dailyTokens:N0} / {dtc:N0} tokens)"));
@@ -585,8 +601,16 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
             feedEntry.Add(input, output, quote);
         }
 
+        var todayTotals = todayAcc.ToTotals();
+        var monthTotals = monthAcc.ToTotals();
         var periodTotals = periodAcc.ToTotals();
-        var budgetStatus = GetBudgetStatus(now);
+        var budgetStatus = EvaluateBudgetStatus(
+            ReadBudgetSettings(),
+            now,
+            todayTotals.TotalTokens,
+            monthTotals.TotalTokens,
+            todayTotals.EstimatedCostUsd,
+            monthTotals.EstimatedCostUsd);
         var periodLabel = normalizedPeriod switch
         {
             "today" => "TODAY (UTC)",
@@ -598,8 +622,8 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
             normalizedPeriod,
             periodLabel,
             days,
-            todayAcc.ToTotals(),
-            monthAcc.ToTotals(),
+            todayTotals,
+            monthTotals,
             periodTotals,
             budgetStatus,
             BuildRows(byStage.Values, periodTotals),
@@ -673,7 +697,7 @@ public sealed class AiUsageService(AppDatabase database, IConfiguration? configu
                 .FirstOrDefault();
     }
 
-    private static string FormatSpend(decimal usd) => usd switch
+    public static string FormatSpend(decimal usd) => usd switch
     {
         <= 0m => "$0.00",
         < 0.01m => string.Create(CultureInfo.InvariantCulture, $"${usd:0.0000}"),

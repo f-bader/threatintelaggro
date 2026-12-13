@@ -478,12 +478,7 @@ public sealed partial class InsightsModel(AppDatabase database, AiUsageService? 
     }, null, null, "ai-telemetry")
         ?? $"/Insights?days={Days}&scope={Uri.EscapeDataString(Scope)}{(FollowedOnly ? "&followedOnly=true" : "")}&aiPeriod={Uri.EscapeDataString(period)}#ai-telemetry";
 
-    public static string FormatCostEstimate(decimal usd) => usd switch
-    {
-        <= 0m => "$0.00",
-        < 0.01m => string.Create(CultureInfo.InvariantCulture, $"${usd:0.0000}"),
-        _ => string.Create(CultureInfo.InvariantCulture, $"${usd:0.00}")
-    };
+    public static string FormatCostEstimate(decimal usd) => AiUsageService.FormatSpend(usd);
 
     public static int CapPercent(long used, long? cap) => cap is > 0
         ? (int)Math.Clamp(Math.Round(100d * used / cap.Value), 0, 100)

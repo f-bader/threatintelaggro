@@ -279,7 +279,8 @@ public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingS
                 var pendingAfterPause = IocExclusionSettings.Get(database, PendingAiAfterPauseKey) == "true";
                 if (!needsReconcile && !pendingAfterPause) continue;
 
-                var budget = (usageService ?? new AiUsageService(database)).GetBudgetStatus();
+                var usage = usageService ?? new AiUsageService(database);
+                var budget = usage.GetBudgetStatus();
                 if (budget.IsPaused)
                 {
                     if (needsReconcile)
@@ -308,6 +309,11 @@ public sealed class ArticleGroupingWorker(AppDatabase database, ArticleGroupingS
                         if (!named.Any(x => x.GeneratedLabel is not null)) break;
                         remaining.RemoveRange(0, batch.Length);
                     }
+                }
+                if (usage.GetBudgetStatus().IsPaused)
+                {
+                    IocExclusionSettings.Set(database, PendingAiAfterPauseKey, "true");
+                    continue;
                 }
                 if (pendingAfterPause)
                     IocExclusionSettings.Set(database, PendingAiAfterPauseKey, "false");

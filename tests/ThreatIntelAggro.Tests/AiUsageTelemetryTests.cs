@@ -399,6 +399,19 @@ public sealed class AiUsageTelemetryTests
         var quote = usage.Quote(AiProviderIds.OpenAI, "gpt-4.1", 1_000_000, 0);
         Assert.Equal(10.00m, quote.EstimatedCostUsd);
 
+        // Configured AI:Pricing without Provider also overrides built-in OpenAI defaults
+        var configuredPricing = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["AI:Pricing:gpt-4.1:InputPerMillionUsd"] = "5.00",
+                ["AI:Pricing:gpt-4.1:OutputPerMillionUsd"] = "15.00"
+            })
+            .Build();
+        var configuredUsage = new AiUsageService(db, configuredPricing);
+        Assert.Equal(10.00m, configuredUsage.Quote(AiProviderIds.OpenAI, "gpt-4.1", 1_000_000, 0).EstimatedCostUsd);
+        usage.RemoveCustomPrice("", "gpt-4.1");
+        Assert.Equal(5.00m, configuredUsage.Quote(AiProviderIds.OpenAI, "gpt-4.1", 1_000_000, 0).EstimatedCostUsd);
+
         // Settings rejects comma decimals cleanly instead of parsing "1,50" as 150
         var settings = new SettingsModel(
             db,
