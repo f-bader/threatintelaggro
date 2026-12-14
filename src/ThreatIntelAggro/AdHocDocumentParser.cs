@@ -216,27 +216,30 @@ public static class AdHocDocumentParser
             return new RawTextResult(false, null, null, null, null, "Choose a valid UTF-8 Markdown or plain text file.");
         }
 
-        var defaultLabel = string.Equals(Path.GetExtension(fileName ?? ""), ".md", StringComparison.OrdinalIgnoreCase) ||
-                           string.Equals(Path.GetExtension(fileName ?? ""), ".markdown", StringComparison.OrdinalIgnoreCase)
-            ? "Markdown report"
-            : "Text report";
+        var isMarkdown = string.Equals(Path.GetExtension(fileName ?? ""), ".md", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(Path.GetExtension(fileName ?? ""), ".markdown", StringComparison.OrdinalIgnoreCase);
+        var defaultLabel = isMarkdown ? "Markdown report" : "Text report";
         var fallbackTitle = string.IsNullOrWhiteSpace(fileName) ? null : Path.GetFileNameWithoutExtension(fileName);
-        var effectiveTitle = string.IsNullOrWhiteSpace(title) ? fallbackTitle : title;
-        return NormalizeRawText(effectiveTitle, sourceLabel, decoded, defaultLabel);
+        var markdownHeading = isMarkdown ? ExtractMarkdownHeading(decoded) : null;
+        var effectiveTitle = !string.IsNullOrWhiteSpace(title)
+            ? title
+            : (!string.IsNullOrWhiteSpace(markdownHeading) ? markdownHeading : fallbackTitle);
+        return NormalizeRawText(effectiveTitle, sourceLabel, decoded, defaultLabel, isFileUpload: true);
     }
 
-    public static RawTextResult NormalizeRawText(string? title, string? sourceLabel, string? rawText, string defaultSourceLabel = "Text report")
+    public static RawTextResult NormalizeRawText(string? title, string? sourceLabel, string? rawText, string defaultSourceLabel = "Text report", bool isFileUpload = false)
     {
         var normalized = NormalizeLineEndings(rawText ?? "").Trim();
         if (string.IsNullOrWhiteSpace(normalized))
         {
-            return new RawTextResult(false, null, null, null, null, "Paste the report or advisory text to analyze.");
+            return new RawTextResult(false, null, null, null, null,
+                isFileUpload ? "The uploaded text file contains no readable text." : "Paste the report or advisory text to analyze.");
         }
 
         if (normalized.Length > MaxContentChars)
         {
             return new RawTextResult(false, null, null, null, null,
-                string.Format(CultureInfo.InvariantCulture, "Pasted text exceeds the {0:N0}-character limit ({1:N0} characters).", MaxContentChars, normalized.Length));
+                string.Format(CultureInfo.InvariantCulture, "Report text exceeds the {0:N0}-character limit ({1:N0} characters).", MaxContentChars, normalized.Length));
         }
 
         var firstLine = normalized.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
@@ -247,6 +250,20 @@ public static class AdHocDocumentParser
 
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant();
         return new RawTextResult(true, resolvedTitle, feedTitle, normalized, $"https://text.invalid/{hash}", null);
+    }
+
+    private static string? ExtractMarkdownHeading(string value)
+    {
+        foreach (var line in NormalizeLineEndings(value).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (line.StartsWith('#'))
+            {
+                var heading = line.TrimStart('#', ' ', '\t').Trim();
+                if (!string.IsNullOrWhiteSpace(heading)) return heading;
+            }
+            break;
+        }
+        return null;
     }
 
     private static string NormalizeLineEndings(string value) =>

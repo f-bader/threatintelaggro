@@ -65,22 +65,25 @@ public class InboxModel(AppDatabase database, AnalysisService analyzer, ArticleG
     [BindProperty(SupportsGet = true)] public string GroupView { get; set; } = "";
     [BindProperty(SupportsGet = true)] public string? GroupKey { get; set; }
     [BindProperty(SupportsGet = true)] public bool ShowIgnoredGroups { get; set; }
-    [BindProperty] public string AdHocUrl { get; set; } = "";
+    [BindProperty] public string? AdHocUrl { get; set; }
     [BindProperty] public IFormFile? AdHocFile { get; set; }
-    [BindProperty] public string AdHocTitle { get; set; } = "";
-    [BindProperty] public string AdHocSourceLabel { get; set; } = "";
-    [BindProperty] public string AdHocRawText { get; set; } = "";
-    [BindProperty] public string AdHocTlp { get; set; } = TlpLevels.Clear;
+    [BindProperty] public string? AdHocTitle { get; set; }
+    [BindProperty] public string? AdHocSourceLabel { get; set; }
+    [BindProperty] public string? AdHocRawText { get; set; }
+    [BindProperty] public string? AdHocTlp { get; set; } = TlpLevels.Clear;
 
     public bool AdHocPasteOpen =>
         !string.IsNullOrWhiteSpace(AdHocRawText) ||
-        ModelState.ContainsKey(nameof(AdHocRawText));
+        HasModelError(nameof(AdHocRawText));
 
     public bool AdHocMetadataOpen =>
         !string.IsNullOrWhiteSpace(AdHocTitle) ||
         !string.IsNullOrWhiteSpace(AdHocSourceLabel) ||
-        ModelState.ContainsKey(nameof(AdHocTitle)) ||
-        ModelState.ContainsKey(nameof(AdHocSourceLabel));
+        HasModelError(nameof(AdHocTitle)) ||
+        HasModelError(nameof(AdHocSourceLabel));
+
+    private bool HasModelError(string key) =>
+        ModelState.TryGetValue(key, out var entry) && entry.Errors.Count > 0;
     [BindProperty] public List<long> SelectedIds { get; set; } = [];
 
     private bool IsAsyncAction => HttpContext is not null && Request.Headers.XRequestedWith.ToString() == "XMLHttpRequest";

@@ -275,6 +275,9 @@ public sealed class AdHocDocumentIngestionTests
     {
         using var fixture = TestDatabase.Create();
         var inbox = CreateInboxModel(fixture.Database);
+        inbox.ModelState.SetModelValue(nameof(InboxModel.AdHocRawText), "", "");
+        inbox.ModelState.SetModelValue(nameof(InboxModel.AdHocTitle), "", "");
+        inbox.ModelState.SetModelValue(nameof(InboxModel.AdHocSourceLabel), "", "");
         inbox.AdHocFile = CreateFormFile([], "empty.pdf", "application/pdf");
 
         var result = await inbox.OnPostAdHocAnalyze(CancellationToken.None);
@@ -302,7 +305,7 @@ public sealed class AdHocDocumentIngestionTests
 
         var mdRow = Assert.Single(db.Query("SELECT feed_title,title,url,content_text,tlp FROM articles"));
         Assert.Equal("Ad hoc · Markdown report", mdRow["feed_title"]);
-        Assert.Equal("brief", mdRow["title"]);
+        Assert.Equal("Campaign Brief", mdRow["title"]);
         Assert.StartsWith("https://text.invalid/", mdRow["url"], StringComparison.Ordinal);
         Assert.Equal("TLP:GREEN", mdRow["tlp"]);
 
