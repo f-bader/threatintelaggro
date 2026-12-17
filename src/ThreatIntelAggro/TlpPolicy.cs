@@ -114,10 +114,12 @@ public sealed record TlpPolicySettings(
     bool BlockRestrictedNotifications = true,
     bool RouteRestrictedToLocalAi = true,
     string LocalAiModel = "",
-    string LocalAiEffort = "")
+    string LocalAiEffort = "",
+    string IocEnrichmentBlockThreshold = TlpLevels.AmberStrict)
 {
     public bool BlocksCloudAi(string? articleTlp) => TlpLevels.MeetsOrExceeds(articleTlp, AiBlockThreshold);
     public bool BlocksExternalKqlValidator(string? articleTlp) => TlpLevels.MeetsOrExceeds(articleTlp, KqlValidatorBlockThreshold);
+    public bool BlocksExternalIocEnrichment(string? articleTlp) => TlpLevels.MeetsOrExceeds(articleTlp, IocEnrichmentBlockThreshold);
     public bool BlocksRssExport(string? articleTlp) => ExcludeRestrictedFromRss && TlpLevels.MeetsOrExceeds(articleTlp, ExportBlockThreshold);
     public bool BlocksApiExport(string? articleTlp) => ExcludeRestrictedFromApi && TlpLevels.MeetsOrExceeds(articleTlp, ExportBlockThreshold);
     public bool BlocksCsvExport(string? articleTlp) => ExcludeRestrictedFromCsv && TlpLevels.MeetsOrExceeds(articleTlp, ExportBlockThreshold);
@@ -128,6 +130,7 @@ public sealed record TlpPolicySettings(
         AiBlockThreshold = TlpLevels.NormalizeThreshold(AiBlockThreshold, TlpLevels.AmberStrict),
         KqlValidatorBlockThreshold = TlpLevels.NormalizeThreshold(KqlValidatorBlockThreshold, TlpLevels.AmberStrict),
         ExportBlockThreshold = TlpLevels.NormalizeThreshold(ExportBlockThreshold, TlpLevels.AmberStrict),
+        IocEnrichmentBlockThreshold = TlpLevels.NormalizeThreshold(IocEnrichmentBlockThreshold, TlpLevels.AmberStrict),
         LocalAiModel = (LocalAiModel ?? "").Trim(),
         LocalAiEffort = AiModelSettings.IsValidEffort(LocalAiEffort) ? LocalAiEffort : ""
     };
@@ -189,6 +192,9 @@ public sealed class TlpPolicyService(AppDatabase database, IConfiguration? confi
         var policy = Read();
         return IsExternalKqlValidator() && policy.BlocksExternalKqlValidator(articleTlp);
     }
+
+    public bool ShouldBlockExternalIocEnrichment(string? articleTlp) =>
+        Read().BlocksExternalIocEnrichment(articleTlp);
 
     public TlpStageDecision ResolveStage(
         AiModelSettings aiSettings,

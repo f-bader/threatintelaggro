@@ -662,6 +662,7 @@ public sealed class NotificationService(
             var normalized = ioc.TryGetProperty("normalized_value", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
             if (!IndicatorNormalization.Matches(type, value, normalized)) normalized = null;
             if (exclusions.Excludes(type, value, normalized)) continue;
+            if (exclusions.MatchWarninglists(type, value, normalized).Any(w => w.ExcludeFromExports)) continue;
 
             var key = IocIndex.DismissalKey(idString, type, value);
             if (dismissed.Contains(key)) continue;

@@ -82,6 +82,18 @@ builder.Services.AddHttpClient<AnalysisService>(client =>
     client.DefaultRequestHeaders.UserAgent.ParseAdd("ThreatIntelAggro/0.1 (+self-hosted research console)");
 }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) });
 builder.Services.AddHttpClient(nameof(M365EndpointUpdater), client => client.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddHttpClient(nameof(MispWarninglistUpdater), client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(45);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("ThreatIntelAggro/0.1 (+self-hosted research console)");
+});
+builder.Services.AddHttpClient(nameof(IocEnrichmentService), client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(20);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("ThreatIntelAggro/0.1 (+self-hosted research console)");
+});
+builder.Services.AddSingleton<MispWarninglistRefreshService>();
+builder.Services.AddSingleton<IocEnrichmentService>();
 builder.Services.AddHttpClient(nameof(VulnerabilityEnrichmentUpdater), client =>
 {
     client.Timeout = TimeSpan.FromSeconds(30);
@@ -170,7 +182,7 @@ app.MapGet("/api/iocs", (HttpRequest request, AppDatabase database, TlpPolicySer
     var includeUnapproved = bool.TryParse(request.Query["includeUnapproved"].FirstOrDefault(), out var include) && include;
     var policy = tlpPolicyService.Read();
     var excludeAtOrAboveTlp = policy.ExcludeRestrictedFromApi && TlpLevels.IsValid(policy.ExportBlockThreshold) ? policy.ExportBlockThreshold : null;
-    var items = IocIndex.Read(database, days, vendor, industry, type, search, includeUnapproved: includeUnapproved, classification: classification, tlp: tlpFilter, excludeAtOrAboveTlp: excludeAtOrAboveTlp);
+    var items = IocIndex.Read(database, days, vendor, industry, type, search, includeUnapproved: includeUnapproved, classification: classification, tlp: tlpFilter, excludeAtOrAboveTlp: excludeAtOrAboveTlp, includeEnrichment: true, excludeWarninglistExportBlocks: true);
     return Results.Json(new { generatedUtc = DateTimeOffset.UtcNow, query = new { days, vendor, industry, type, search, classification, tlp = tlpFilter, includeUnapproved }, count = items.Count, items });
 }).RequireRateLimiting(IocRateLimit);
 app.MapRazorPages();
@@ -201,7 +213,9 @@ namespace ThreatIntelAggro
             services.AddHostedService<FeedScheduler>();
             services.AddHostedService<AnalysisQueue>();
             services.AddHostedService<M365EndpointUpdater>();
+            services.AddHostedService<MispWarninglistUpdater>();
             services.AddHostedService<VulnerabilityEnrichmentUpdater>();
+            services.AddHostedService<IocEnrichmentWorker>();
             services.AddHostedService<NotificationWorker>();
         }
     }

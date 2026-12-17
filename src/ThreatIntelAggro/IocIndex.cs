@@ -9,12 +9,14 @@ public sealed record IocRecord(
     string ArticleUrl, string ArticleDate, string[] Vendors, string[] Industries,
     string[] Mitre, bool Approved, DateTimeOffset? ExpiresUtc, string? OriginalRole = null,
     [property: JsonIgnore] bool Archived = false, [property: JsonIgnore] bool Excluded = false, [property: JsonIgnore] bool Expired = false,
-    string ArticleTlp = TlpLevels.Clear);
+    string ArticleTlp = TlpLevels.Clear,
+    IocWarninglistHit[]? Warninglists = null,
+    IocEnrichmentRecord[]? Enrichment = null);
 
 public static class IocIndex
 {
     public static IReadOnlyList<IocRecord> Read(AppDatabase database, int? days = null,
-        string? vendor = null, string? industry = null, string? type = null, string? search = null, bool archived = false, bool includeUnapproved = false, bool includeNonActionable = false, string? classification = null, bool includeFiltered = false, IReadOnlyCollection<long>? articleIds = null, string? tlp = null, string? excludeAtOrAboveTlp = null)
+        string? vendor = null, string? industry = null, string? type = null, string? search = null, bool archived = false, bool includeUnapproved = false, bool includeNonActionable = false, string? classification = null, bool includeFiltered = false, IReadOnlyCollection<long>? articleIds = null, string? tlp = null, string? excludeAtOrAboveTlp = null, bool includeEnrichment = false, bool excludeWarninglistExportBlocks = false)
     {
         var args = new List<object?>();
         var dateFilter = "";
@@ -80,15 +82,45 @@ public static class IocIndex
                     DateTimeOffset? expiresUtc = DateTimeOffset.TryParse(articleDate, out var observed) && expiryDays > 0 ? observed.AddDays(expiryDays) : null;
                     var isExpired = expiresUtc is not null && expiresUtc <= DateTimeOffset.UtcNow;
                     if (!includeFiltered && isExpired) continue;
-                    var record = new IocRecord(typeName, value, normalizedValue, effectiveRole, Text(ioc, "context"), Text(ioc, "confidence"), Text(ioc, "basis"), article["id"]!, article["title"] ?? "", article["url"] ?? "", articleDate, vendors, industries, mitre, isApproved, expiresUtc, overridden ? originalRole : null, isArchived, isExcluded, isExpired, articleTlp);
+                    var warninglistHits = exclusions.MatchWarninglists(typeName, value, normalizedValue);
+                    if (excludeWarninglistExportBlocks && warninglistHits.Any(w => w.ExcludeFromExports)) continue;
+                    var record = new IocRecord(typeName, value, normalizedValue, effectiveRole, Text(ioc, "context"), Text(ioc, "confidence"), Text(ioc, "basis"), article["id"]!, article["title"] ?? "", article["url"] ?? "", articleDate, vendors, industries, mitre, isApproved, expiresUtc, overridden ? originalRole : null, isArchived, isExcluded, isExpired, articleTlp, warninglistHits);
                     if (!Contains(vendors, vendor) || !Contains(industries, industry) || (!string.IsNullOrWhiteSpace(type) && !record.Type.Equals(type, StringComparison.OrdinalIgnoreCase))) continue;
-                    if (!string.IsNullOrWhiteSpace(search) && !string.Join(' ', record.Type, record.Value, record.NormalizedValue, record.Role, record.Context, record.ArticleTitle, string.Join(' ', vendors), string.Join(' ', industries), string.Join(' ', mitre)).Contains(search, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!includeEnrichment && !string.IsNullOrWhiteSpace(search) && !MatchesSearch(record, search)) continue;
                     records.Add(record);
                 }
             }
             catch (JsonException) { }
         }
+        if (includeEnrichment && records.Count > 0)
+        {
+            var keys = records.Select(r => IocEnrichmentStore.Canonicalize(r.Type, r.Value, r.NormalizedValue)).ToArray();
+            var enrichmentLookup = IocEnrichmentStore.ReadForIndicators(database, keys);
+            for (var i = 0; i < records.Count; i++)
+            {
+                var key = keys[i];
+                var enriched = key.IsSupported && enrichmentLookup.TryGetValue((key.Kind, key.NormalizedValue), out var rows)
+                    ? rows
+                    : [];
+                records[i] = records[i] with { Enrichment = enriched };
+            }
+        }
+        if (includeEnrichment && !string.IsNullOrWhiteSpace(search))
+            records = records.Where(r => MatchesSearch(r, search)).ToList();
         return records;
+    }
+
+    public static bool MatchesSearch(IocRecord record, string? search)
+    {
+        if (string.IsNullOrWhiteSpace(search)) return true;
+        var warningText = record.Warninglists is { Length: > 0 }
+            ? string.Join(' ', record.Warninglists.Select(w => w.Name))
+            : "";
+        var enrichmentText = record.Enrichment is { Length: > 0 }
+            ? string.Join(' ', record.Enrichment.Select(e => $"{e.ProviderDisplayName} {e.Verdict} {e.Summary} {string.Join(' ', e.Tags)}"))
+            : "";
+        return string.Join(' ', record.Type, record.Value, record.NormalizedValue, record.Role, record.Context, record.ArticleTitle, string.Join(' ', record.Vendors), string.Join(' ', record.Industries), string.Join(' ', record.Mitre), warningText, enrichmentText)
+            .Contains(search, StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsActionableRole(string? role) => role?.Trim().Equals("malicious", StringComparison.OrdinalIgnoreCase) == true || role?.Trim().Equals("suspicious", StringComparison.OrdinalIgnoreCase) == true;

@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace ThreatIntelAggro.Pages;
 
-public sealed class SettingsModel(AppDatabase database, AiModelSettingsService aiModelSettings, AiProviderRegistry aiProviders, BriefingService briefings, HomeFeedRoute? homeRoute = null, BackupManager? backups = null, IHttpClientFactory? httpClients = null, IConfiguration? configuration = null, NotificationSettingsService? notificationSettings = null, NotificationService? notificationService = null, TlpPolicyService? tlpPolicyService = null, AiUsageService? aiUsage = null) : PageModel
+public sealed class SettingsModel(AppDatabase database, AiModelSettingsService aiModelSettings, AiProviderRegistry aiProviders, BriefingService briefings, HomeFeedRoute? homeRoute = null, BackupManager? backups = null, IHttpClientFactory? httpClients = null, IConfiguration? configuration = null, NotificationSettingsService? notificationSettings = null, NotificationService? notificationService = null, TlpPolicyService? tlpPolicyService = null, AiUsageService? aiUsage = null, MispWarninglistRefreshService? warninglistUpdater = null, IocEnrichmentService? iocEnrichmentService = null) : PageModel
 {
     public IReadOnlyList<Dictionary<string, string?>> BriefingFollows { get; private set; } = [];
     public IReadOnlyList<string> AvailableBriefingVendors { get; private set; } = [];
@@ -36,6 +36,12 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     public bool ExcludeM365 { get; private set; }
     public string M365RefreshedUtc { get; private set; } = "";
     public string M365RefreshError { get; private set; } = "";
+    public IReadOnlyList<MispWarninglistState> MispWarninglists { get; private set; } = [];
+    public int EnabledWarninglistCount => MispWarninglists.Count(x => x.Mode != MispWarninglistModes.Off);
+    public IReadOnlyList<IocEnrichmentProviderStatus> IocEnrichmentProviders { get; private set; } = [];
+    public int ConfiguredIocEnrichmentProviderCount => IocEnrichmentProviders.Count(x => x.Configured);
+    public bool AutoEnrichIocsEnabled { get; private set; }
+    [BindProperty] public bool AutoEnrichIocsEnabledInput { get; set; }
     public bool VulnEnrichmentEnabled { get; private set; } = true;
     public string VulnKevRefreshedUtc { get; private set; } = "";
     public string VulnKevCount { get; private set; } = "";
@@ -80,6 +86,7 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     [BindProperty] public string TlpAiThresholdInput { get; set; } = TlpLevels.AmberStrict;
     [BindProperty] public string TlpKqlThresholdInput { get; set; } = TlpLevels.AmberStrict;
     [BindProperty] public string TlpExportThresholdInput { get; set; } = TlpLevels.AmberStrict;
+    [BindProperty] public string TlpIocEnrichmentThresholdInput { get; set; } = TlpLevels.AmberStrict;
     [BindProperty] public bool TlpExcludeRssInput { get; set; } = true;
     [BindProperty] public bool TlpExcludeApiInput { get; set; } = true;
     [BindProperty] public bool TlpExcludeCsvInput { get; set; }
@@ -177,7 +184,8 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
     {
         if (!TlpLevels.IsValidThreshold(TlpAiThresholdInput) ||
             !TlpLevels.IsValidThreshold(TlpKqlThresholdInput) ||
-            !TlpLevels.IsValidThreshold(TlpExportThresholdInput))
+            !TlpLevels.IsValidThreshold(TlpExportThresholdInput) ||
+            !TlpLevels.IsValidThreshold(TlpIocEnrichmentThresholdInput))
         {
             Notice = "Select valid TLP thresholds.";
             Load();
@@ -196,7 +204,8 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
                 BlockRestrictedNotifications: TlpBlockNotificationsInput,
                 RouteRestrictedToLocalAi: TlpRouteLocalInput,
                 LocalAiModel: (TlpLocalModelInput ?? "").Trim(),
-                LocalAiEffort: TlpLocalEffortInput ?? ""));
+                LocalAiEffort: TlpLocalEffortInput ?? "",
+                IocEnrichmentBlockThreshold: TlpLevels.NormalizeThreshold(TlpIocEnrichmentThresholdInput)));
             Notice = "TLP data-handling guardrails saved.";
             return RedirectToPage();
         }
@@ -586,6 +595,66 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         return RedirectToPage();
     }
 
+    public IActionResult OnPostSaveMispWarninglists(string[]? listId, string[]? mode, string[]? excludeExportIds)
+    {
+        if (listId is null || mode is null || listId.Length != mode.Length)
+        {
+            Notice = "Invalid MISP warninglist selection.";
+            Load();
+            return Page();
+        }
+        var exportSet = (excludeExportIds ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var selections = new List<(string ListId, string Mode, bool ExcludeFromExports)>(listId.Length);
+        for (var i = 0; i < listId.Length; i++)
+        {
+            if (MispWarninglistCatalog.Find(listId[i]) is null) continue;
+            selections.Add((listId[i], MispWarninglistModes.Normalize(mode[i]), exportSet.Contains(listId[i])));
+        }
+        MispWarninglistStore.SaveSettings(database, selections);
+        Notice = "MISP Warninglists settings saved. Enabled lists refresh automatically in the background or via Refresh Enabled Lists.";
+        return RedirectToPage();
+    }
+
+    public async Task<IActionResult> OnPostRefreshMispWarninglistsAsync(string[]? listId, string[]? mode, string[]? excludeExportIds, CancellationToken cancellationToken)
+    {
+        if (listId is not null && mode is not null && listId.Length == mode.Length)
+        {
+            var exportSet = (excludeExportIds ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var selections = new List<(string ListId, string Mode, bool ExcludeFromExports)>(listId.Length);
+            for (var i = 0; i < listId.Length; i++)
+            {
+                if (MispWarninglistCatalog.Find(listId[i]) is null) continue;
+                selections.Add((listId[i], MispWarninglistModes.Normalize(mode[i]), exportSet.Contains(listId[i])));
+            }
+            MispWarninglistStore.SaveSettings(database, selections);
+        }
+        if (warninglistUpdater is null)
+        {
+            Notice = "MISP Warninglists updater is unavailable.";
+            return RedirectToPage();
+        }
+        var (updated, failed) = await warninglistUpdater.RefreshDueListsAsync(force: true, cancellationToken);
+        Notice = updated == 0 && failed == 0
+            ? "No MISP Warninglists are currently enabled. Set at least one list to Warn only or Exclude first."
+            : $"MISP Warninglists refresh finished: {updated} updated, {failed} failed.";
+        return RedirectToPage();
+    }
+
+    public IActionResult OnPostSaveIocEnrichment(string[]? submittedProviders, string[]? enabledProviders)
+    {
+        IocEnrichmentStore.SetAutoEnrichmentEnabled(database, AutoEnrichIocsEnabledInput);
+        var enabledSet = (enabledProviders ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var providerId in submittedProviders ?? [])
+        {
+            if (IocEnrichmentProviderIds.All.Contains(providerId, StringComparer.OrdinalIgnoreCase))
+                IocEnrichmentStore.SetProviderEnabled(database, providerId, enabledSet.Contains(providerId));
+        }
+        Notice = AutoEnrichIocsEnabledInput
+            ? "External IOC enrichment settings saved. Background auto-enrichment is enabled for suspicious and context-only indicators."
+            : "External IOC enrichment settings saved.";
+        return RedirectToPage();
+    }
+
     public IActionResult OnPostToggleVulnEnrichment(bool enabled)
     {
         IocExclusionSettings.Set(database, "vuln_enrichment_enabled", enabled ? "true" : "false");
@@ -736,6 +805,11 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         ExcludeM365 = IocExclusionSettings.Get(database, "exclude_m365_endpoints") == "true";
         M365RefreshedUtc = IocExclusionSettings.Get(database, "m365_endpoints_refreshed_utc");
         M365RefreshError = IocExclusionSettings.Get(database, "m365_endpoints_error");
+        MispWarninglists = MispWarninglistStore.ReadAllStates(database);
+        var effectiveEnrichment = iocEnrichmentService ?? new IocEnrichmentService(database, httpClients ?? NullHttpClientFactory.Instance, configuration ?? new ConfigurationBuilder().Build(), tlpPolicyService ?? new TlpPolicyService(database, configuration), Microsoft.Extensions.Logging.Abstractions.NullLogger<IocEnrichmentService>.Instance);
+        IocEnrichmentProviders = effectiveEnrichment.ReadProviderStatuses();
+        AutoEnrichIocsEnabled = IocEnrichmentStore.IsAutoEnrichmentEnabled(database);
+        AutoEnrichIocsEnabledInput = AutoEnrichIocsEnabled;
         VulnEnrichmentEnabled = VulnerabilityEnrichmentStore.IsEnabled(database, configuration);
         VulnKevRefreshedUtc = IocExclusionSettings.Get(database, "vuln_kev_refreshed_utc");
         VulnKevCount = IocExclusionSettings.Get(database, "vuln_kev_count");
@@ -763,6 +837,7 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         TlpAiThresholdInput = CurrentTlpPolicy.AiBlockThreshold;
         TlpKqlThresholdInput = CurrentTlpPolicy.KqlValidatorBlockThreshold;
         TlpExportThresholdInput = CurrentTlpPolicy.ExportBlockThreshold;
+        TlpIocEnrichmentThresholdInput = CurrentTlpPolicy.IocEnrichmentBlockThreshold;
         TlpExcludeRssInput = CurrentTlpPolicy.ExcludeRestrictedFromRss;
         TlpExcludeApiInput = CurrentTlpPolicy.ExcludeRestrictedFromApi;
         TlpExcludeCsvInput = CurrentTlpPolicy.ExcludeRestrictedFromCsv;
@@ -785,3 +860,9 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
 }
 
 public sealed record AiProviderStatus(string Id, string DisplayName, bool Configured, string RetentionNote);
+
+file sealed class NullHttpClientFactory : IHttpClientFactory
+{
+    public static readonly NullHttpClientFactory Instance = new();
+    public HttpClient CreateClient(string name) => new();
+}
