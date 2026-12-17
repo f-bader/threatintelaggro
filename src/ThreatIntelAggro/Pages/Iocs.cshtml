@@ -90,7 +90,7 @@
             @if (item.Tags.Length > 0) { <small>Tags: @string.Join(", ", item.Tags.Take(6))</small> }
             @if (DateTimeOffset.TryParse(item.CheckedUtc, out var checkedAt)) { <small title="Expires @item.ExpiresUtc">Checked @checkedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm")</small> }
             @if (!string.IsNullOrWhiteSpace(item.LastError)) { <small class="ioc-enrich-error">@item.LastError</small> }
-            @if (!string.IsNullOrWhiteSpace(item.Permalink)) { <a class="small-action" href="@item.Permalink" target="_blank" rel="noopener noreferrer">VIEW ↗</a> }
+            @if (!string.IsNullOrWhiteSpace(item.Permalink)) { <a class="small-action" href="@item.Permalink" target="_blank" rel="noopener noreferrer" aria-label="View @item.ProviderDisplayName report">VIEW ↗</a> }
            </li>
           }
          </ul>

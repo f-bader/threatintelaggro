@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace ThreatIntelAggro;
@@ -100,7 +102,7 @@ public sealed record IocEnrichmentRecord(
     string Permalink,
     string CheckedUtc,
     string ExpiresUtc,
-    string? LastError);
+    [property: JsonIgnore] string? LastError);
 
 public sealed record IocEnrichmentTarget(
     string Type,
@@ -223,7 +225,7 @@ public static partial class IocEnrichmentStore
 
         foreach (var chunk in distinct.Chunk(300))
         {
-            var values = chunk.Select(k => k.NormalizedValue).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var values = chunk.Select(k => k.NormalizedValue).Distinct(StringComparer.Ordinal).ToArray();
             var placeholders = string.Join(',', values.Select(_ => "?"));
             var rows = database.Query(
                 $"SELECT {Columns} FROM ioc_enrichment_cache WHERE normalized_value IN ({placeholders}) ORDER BY provider",
@@ -275,6 +277,7 @@ public static partial class IocEnrichmentStore
         DateTimeOffset expiresUtc)
     {
         var tagsJson = JsonSerializer.Serialize(result.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase).Take(16).ToArray());
+        var safePermalink = SanitizeHttpUrl(result.Permalink, "");
         var error = string.IsNullOrWhiteSpace(result.LastError)
             ? null
             : (result.LastError.Length > 300 ? result.LastError[..300] : result.LastError);
@@ -308,11 +311,22 @@ public static partial class IocEnrichmentStore
             result.SightingsCount,
             result.ConfidenceScore,
             tagsJson,
-            result.Permalink,
+            safePermalink,
             result.RawSummaryJson,
             checkedUtc.ToString("O"),
             expiresUtc.ToString("O"),
             error);
+    }
+
+    public static string SanitizeHttpUrl(string? candidate, string fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(candidate) &&
+            Uri.TryCreate(candidate.Trim(), UriKind.Absolute, out var uri) &&
+            uri.Scheme is "http" or "https")
+        {
+            return uri.AbsoluteUri;
+        }
+        return fallback;
     }
 
     private static IocEnrichmentRecord MapRow(Dictionary<string, string?> row)
@@ -338,7 +352,7 @@ public static partial class IocEnrichmentStore
             int.TryParse(row.GetValueOrDefault("sightings_count"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sight) ? sight : 0,
             int.TryParse(row.GetValueOrDefault("confidence_score"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var conf) ? conf : null,
             tags,
-            row.GetValueOrDefault("permalink") ?? "",
+            SanitizeHttpUrl(row.GetValueOrDefault("permalink"), ""),
             row.GetValueOrDefault("checked_utc") ?? "",
             row.GetValueOrDefault("expires_utc") ?? "",
             row.GetValueOrDefault("last_error"));
@@ -365,7 +379,8 @@ public sealed class VirusTotalEnrichmentProvider : IIocEnrichmentProvider
     public int DefaultDailyQuota => 500;
 
     public bool Supports(CanonicalIndicatorKey indicator) =>
-        indicator.Kind is "ip" or "domain" or "url" or "hash";
+        indicator.Kind is "ip" or "domain" or "url" ||
+        (indicator.Kind == "hash" && indicator.NormalizedValue.Length is 32 or 40 or 64);
 
     public bool IsConfigured(IConfiguration configuration) =>
         !string.IsNullOrWhiteSpace(configuration["IocEnrichment:VirusTotal:ApiKey"]);
@@ -570,9 +585,10 @@ public sealed class GreyNoiseEnrichmentProvider : IIocEnrichmentProvider
         var classification = root.TryGetProperty("classification", out var clsEl) && clsEl.ValueKind == JsonValueKind.String ? clsEl.GetString()?.Trim().ToLowerInvariant() : null;
         var name = root.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String ? nameEl.GetString()?.Trim() : null;
         var message = root.TryGetProperty("message", out var msgEl) && msgEl.ValueKind == JsonValueKind.String ? msgEl.GetString()?.Trim() : null;
-        var link = root.TryGetProperty("link", out var linkEl) && linkEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(linkEl.GetString())
-            ? linkEl.GetString()!.Trim()
-            : fallbackPermalink;
+        var rawLink = root.TryGetProperty("link", out var linkEl) && linkEl.ValueKind == JsonValueKind.String
+            ? linkEl.GetString()
+            : null;
+        var link = IocEnrichmentStore.SanitizeHttpUrl(rawLink, fallbackPermalink);
 
         var verdict = riot || classification == "benign"
             ? IocEnrichmentVerdicts.Benign
@@ -679,9 +695,10 @@ public sealed class UrlhausEnrichmentProvider : IIocEnrichmentProvider
                 0, 0, 0, null, [], fallbackPermalink, JsonSerializer.Serialize(new { query_status = queryStatus }));
         }
 
-        var reference = root.TryGetProperty("urlhaus_reference", out var refEl) && refEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(refEl.GetString())
-            ? refEl.GetString()!.Trim()
-            : fallbackPermalink;
+        var rawReference = root.TryGetProperty("urlhaus_reference", out var refEl) && refEl.ValueKind == JsonValueKind.String
+            ? refEl.GetString()
+            : null;
+        var reference = IocEnrichmentStore.SanitizeHttpUrl(rawReference, fallbackPermalink);
         var urlStatus = root.TryGetProperty("url_status", out var usEl) && usEl.ValueKind == JsonValueKind.String ? usEl.GetString()?.Trim() : null;
         var threat = root.TryGetProperty("threat", out var thEl) && thEl.ValueKind == JsonValueKind.String ? thEl.GetString()?.Trim() : null;
         var signature = root.TryGetProperty("signature", out var sigEl) && sigEl.ValueKind == JsonValueKind.String ? sigEl.GetString()?.Trim() : null;
@@ -731,7 +748,8 @@ public sealed class ThreatFoxEnrichmentProvider : IIocEnrichmentProvider
     public int DefaultDailyQuota => 1000;
 
     public bool Supports(CanonicalIndicatorKey indicator) =>
-        indicator.Kind is "ip" or "domain" or "url" or "hash";
+        indicator.Kind is "ip" or "domain" or "url" ||
+        (indicator.Kind == "hash" && indicator.NormalizedValue.Length is 32 or 40 or 64);
 
     public bool IsConfigured(IConfiguration configuration) =>
         !string.IsNullOrWhiteSpace(GetAuthKey(configuration));
@@ -863,6 +881,7 @@ public sealed class IocEnrichmentService(
 
     private readonly object _rateGate = new();
     private readonly Dictionary<string, Queue<DateTimeOffset>> _minuteWindows = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<(string Kind, string Value, string Provider), SemaphoreSlim> _lookupGates = new();
 
     public IReadOnlyList<IocEnrichmentProviderStatus> ReadProviderStatuses()
     {
@@ -890,12 +909,16 @@ public sealed class IocEnrichmentService(
     public bool HasSupportingActiveProvider(string type, string value, string? normalizedValue)
     {
         var key = IocEnrichmentStore.Canonicalize(type, value, normalizedValue);
-        if (!key.IsSupported) return false;
-        return _providers.Any(p =>
-            p.IsConfigured(configuration) &&
-            IocEnrichmentStore.IsProviderEnabled(database, p.Id) &&
-            p.Supports(key));
+        return key.IsSupported && SupportingActiveProviderIds(key).Length > 0;
     }
+
+    public string[] SupportingActiveProviderIds(CanonicalIndicatorKey key) =>
+        !key.IsSupported
+            ? []
+            : _providers
+                .Where(p => p.IsConfigured(configuration) && IocEnrichmentStore.IsProviderEnabled(database, p.Id) && p.Supports(key))
+                .Select(p => p.Id)
+                .ToArray();
 
     public Task<IocEnrichmentOutcome> EnrichIndicatorAsync(
         IocEnrichmentTarget target,
@@ -919,7 +942,6 @@ public sealed class IocEnrichmentService(
 
         var cacheTtlHours = Math.Clamp(configuration.GetValue("IocEnrichment:CacheTtlHours", 24), 1, 720);
         var client = httpClients.CreateClient(nameof(IocEnrichmentService));
-        var now = DateTimeOffset.UtcNow;
 
         var lookedUp = 0;
         var cacheHits = 0;
@@ -959,43 +981,60 @@ public sealed class IocEnrichmentService(
                 continue;
             }
 
-            var cached = IocEnrichmentStore.ReadCachedByProvider(database, key);
             foreach (var provider in supporting)
             {
-                if (!forceRefresh &&
-                    cached.TryGetValue(provider.Id, out var existing) &&
-                    DateTimeOffset.TryParse(existing.ExpiresUtc, out var expiresAt) &&
-                    expiresAt > now)
-                {
-                    cacheHits++;
-                    continue;
-                }
-
-                if (!TryConsumeQuota(provider, now))
-                {
-                    skippedRateLimit++;
-                    continue;
-                }
-
+                var gate = _lookupGates.GetOrAdd((key.Kind, key.NormalizedValue, provider.Id), _ => new SemaphoreSlim(1, 1));
+                await gate.WaitAsync(cancellationToken);
                 try
                 {
-                    var result = await provider.LookupAsync(client, configuration, key, cancellationToken);
-                    var expiresUtc = result.IsTransientError ? now.AddMinutes(15) : now.AddHours(cacheTtlHours);
-                    IocEnrichmentStore.Upsert(database, key, provider.Id, result, now, expiresUtc);
-                    lookedUp++;
+                    var now = DateTimeOffset.UtcNow;
+                    if (!forceRefresh)
+                    {
+                        var cached = IocEnrichmentStore.ReadCachedByProvider(database, key);
+                        if (cached.TryGetValue(provider.Id, out var existing) &&
+                            DateTimeOffset.TryParse(existing.ExpiresUtc, out var expiresAt) &&
+                            expiresAt > now)
+                        {
+                            cacheHits++;
+                            continue;
+                        }
+                    }
+
+                    if (!TryConsumeQuota(provider, DateTimeOffset.UtcNow))
+                    {
+                        skippedRateLimit++;
+                        continue;
+                    }
+
+                    try
+                    {
+                        var result = await provider.LookupAsync(client, configuration, key, cancellationToken);
+                        var completedAt = DateTimeOffset.UtcNow;
+                        var expiresUtc = result.IsTransientError ? completedAt.AddMinutes(15) : completedAt.AddHours(cacheTtlHours);
+                        IocEnrichmentStore.Upsert(database, key, provider.Id, result, completedAt, expiresUtc);
+                        lookedUp++;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                    {
+                        var failedAt = DateTimeOffset.UtcNow;
+                        var statusCode = ex is HttpRequestException httpEx ? httpEx.StatusCode : null;
+                        var isTransient = statusCode is not (HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.UnprocessableEntity);
+                        var errorMessage = statusCode is { } code
+                            ? $"HTTP {(int)code}: {ex.Message}"
+                            : ex.Message;
+                        var failure = new ProviderEnrichmentResult(
+                            IocEnrichmentVerdicts.Error,
+                            "Lookup failed",
+                            0, 0, 0, null, [], "", "{}", errorMessage, IsTransientError: isTransient);
+                        var expiresUtc = isTransient ? failedAt.AddMinutes(15) : failedAt.AddHours(cacheTtlHours);
+                        IocEnrichmentStore.Upsert(database, key, provider.Id, failure, failedAt, expiresUtc);
+                        errors++;
+                        log.LogWarning("IOC enrichment failed via {Provider} for {Kind}:{Value}: {Message}", provider.Id, key.Kind, key.NormalizedValue, errorMessage);
+                    }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                finally
                 {
-                    var errorMessage = ex is HttpRequestException httpEx && httpEx.StatusCode is { } code
-                        ? $"HTTP {(int)code}: {ex.Message}"
-                        : ex.Message;
-                    var failure = new ProviderEnrichmentResult(
-                        IocEnrichmentVerdicts.Error,
-                        "Lookup failed",
-                        0, 0, 0, null, [], "", "{}", errorMessage, IsTransientError: true);
-                    IocEnrichmentStore.Upsert(database, key, provider.Id, failure, now, now.AddMinutes(15));
-                    errors++;
-                    log.LogWarning("IOC enrichment failed via {Provider} for {Kind}:{Value}: {Message}", provider.Id, key.Kind, key.NormalizedValue, errorMessage);
+                    gate.Release();
                 }
             }
         }
@@ -1102,26 +1141,38 @@ public sealed class IocEnrichmentWorker(
             var policy = tlpPolicyService.Read();
             var candidates = IocIndex.Read(database, days: 30, includeUnapproved: true, includeNonActionable: true)
                 .Where(ioc => !IocIndex.MatchesClassification(ioc.Role, "malicious"))
-                .Where(ioc => !policy.BlocksExternalIocEnrichment(ioc.ArticleTlp))
-                .Where(ioc => enrichmentService.HasSupportingActiveProvider(ioc.Type, ioc.Value, ioc.NormalizedValue))
+                .Select(ioc => (Record: ioc, Key: IocEnrichmentStore.Canonicalize(ioc.Type, ioc.Value, ioc.NormalizedValue)))
+                .Where(item => item.Key.IsSupported)
+                .GroupBy(item => item.Key)
+                .Select(group =>
+                {
+                    var maxTlp = group.Select(g => g.Record.ArticleTlp).Aggregate(TlpLevels.Clear, (acc, t) => TlpLevels.Max(acc, t));
+                    var sample = group.First().Record;
+                    return (Key: group.Key, Sample: sample, MaxTlp: maxTlp);
+                })
+                .Where(item => !policy.BlocksExternalIocEnrichment(item.MaxTlp))
+                .Where(item => enrichmentService.SupportingActiveProviderIds(item.Key).Length > 0)
                 .ToArray();
 
             if (candidates.Length == 0) return;
 
-            var keys = candidates.Select(c => IocEnrichmentStore.Canonicalize(c.Type, c.Value, c.NormalizedValue)).ToArray();
-            var existing = IocEnrichmentStore.ReadForIndicators(database, keys);
+            var existing = IocEnrichmentStore.ReadForIndicators(database, candidates.Select(c => c.Key));
             var now = DateTimeOffset.UtcNow;
 
             var uncachedTargets = candidates
                 .Where(c =>
                 {
-                    var key = IocEnrichmentStore.Canonicalize(c.Type, c.Value, c.NormalizedValue);
-                    if (!existing.TryGetValue((key.Kind, key.NormalizedValue), out var rows) || rows.Length == 0)
+                    var supportingIds = enrichmentService.SupportingActiveProviderIds(c.Key);
+                    if (!existing.TryGetValue((c.Key.Kind, c.Key.NormalizedValue), out var rows) || rows.Length == 0)
                         return true;
-                    return rows.All(r => !DateTimeOffset.TryParse(r.ExpiresUtc, out var exp) || exp <= now);
+                    var freshProviders = rows
+                        .Where(r => DateTimeOffset.TryParse(r.ExpiresUtc, out var exp) && exp > now)
+                        .Select(r => r.Provider)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    return supportingIds.Any(id => !freshProviders.Contains(id));
                 })
                 .Take(15)
-                .Select(c => new IocEnrichmentTarget(c.Type, c.Value, c.NormalizedValue, c.ArticleTlp))
+                .Select(c => new IocEnrichmentTarget(c.Sample.Type, c.Sample.Value, c.Sample.NormalizedValue, c.MaxTlp))
                 .ToArray();
 
             if (uncachedTargets.Length == 0) return;

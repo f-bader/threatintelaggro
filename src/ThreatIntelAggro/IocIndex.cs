@@ -110,8 +110,9 @@ public static class IocIndex
         return records;
     }
 
-    private static bool MatchesSearch(IocRecord record, string search)
+    public static bool MatchesSearch(IocRecord record, string? search)
     {
+        if (string.IsNullOrWhiteSpace(search)) return true;
         var warningText = record.Warninglists is { Length: > 0 }
             ? string.Join(' ', record.Warninglists.Select(w => w.Name))
             : "";

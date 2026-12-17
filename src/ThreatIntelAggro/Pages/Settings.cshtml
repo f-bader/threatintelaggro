@@ -419,7 +419,6 @@
     <div class="warninglist-grid">
       @foreach (var wl in Model.MispWarninglists)
       {
-        var isWarn = wl.Mode == MispWarninglistModes.Warn;
         <div class="warninglist-card" data-warninglist-id="@wl.ListId">
           <input type="hidden" name="listId" value="@wl.ListId" />
           <div class="warninglist-card-head">
@@ -475,7 +474,7 @@
             <span class="api-key-status @(provider.Configured ? "is-active" : "is-missing")">@(provider.Configured ? "CONFIGURED" : "MISSING KEY")</span>
           </div>
           <small class="ioc-provider-meta">Supports: @provider.SupportedKindsLabel</small>
-          <small class="ioc-provider-meta">Rate limit: @provider.RequestsPerMinute/min · Today: @provider.RequestsToday / @provider.DailyQuota</small>
+          <small class="ioc-provider-meta">Rate limit: @(provider.RequestsPerMinute > 0 ? $"{provider.RequestsPerMinute}/min" : "Unlimited/min") · Today: @provider.RequestsToday / @(provider.DailyQuota > 0 ? provider.DailyQuota.ToString() : "Unlimited")</small>
           @if (provider.Configured)
           {
             <input type="hidden" name="submittedProviders" value="@provider.Id" />

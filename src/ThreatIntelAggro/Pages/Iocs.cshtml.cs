@@ -124,7 +124,7 @@ public sealed class IocsModel(AppDatabase database, IocEnrichmentService? enrich
 
     private IActionResult ApplyBulkReview(string[]? selection, string? operation, string? bulkRole)
     {
-        if (selection is null || selection.Length is < 1 or > 500) return BadRequest("Select 1–500 indicators.");
+        if (selection is null || selection.Length is < 1 or > 50) return BadRequest("Select 1–50 indicators to enrich at once.");
         if (operation is not ("classify" or "approve" or "dismiss")) return BadRequest("Choose a valid bulk action.");
         if (operation == "classify" && bulkRole is not ("malicious" or "suspicious")) return BadRequest("Choose a classification.");
 
@@ -212,7 +212,7 @@ public sealed class IocsModel(AppDatabase database, IocEnrichmentService? enrich
             Notice = "External IOC enrichment service is unavailable.";
             return RedirectToCurrentView();
         }
-        if (selection is null || selection.Length is < 1 or > 500) return BadRequest("Select 1–500 indicators.");
+        if (selection is null || selection.Length is < 1 or > 50) return BadRequest("Select 1–50 indicators to enrich at once.");
 
         var selected = new List<BulkIndicator>();
         try
@@ -333,7 +333,7 @@ public sealed class IocsModel(AppDatabase database, IocEnrichmentService? enrich
     private bool MatchesApproval(IocRecord record) => Approval switch { "approved" => record.Approved, "pending" => !record.Approved, _ => true };
     private static bool Matches(string value, string? selected) => string.IsNullOrWhiteSpace(selected) || value.Equals(selected, StringComparison.OrdinalIgnoreCase);
     private static bool Contains(IEnumerable<string> values, string? selected) => string.IsNullOrWhiteSpace(selected) || values.Any(x => x.Equals(selected, StringComparison.OrdinalIgnoreCase));
-    private static bool MatchesSearch(IocRecord x, string? search) => string.IsNullOrWhiteSpace(search) || string.Join(' ', x.Type, x.Value, x.NormalizedValue, x.Role, x.Context, x.ArticleTitle, string.Join(' ', x.Vendors), string.Join(' ', x.Industries), string.Join(' ', x.Mitre), string.Join(' ', x.Warninglists?.Select(w => w.Name) ?? []), string.Join(' ', x.Enrichment?.Select(e => $"{e.ProviderDisplayName} {e.Verdict} {e.Summary}") ?? [])).Contains(search, StringComparison.OrdinalIgnoreCase);
+    private static bool MatchesSearch(IocRecord x, string? search) => IocIndex.MatchesSearch(x, search);
 
     public string IndustryLabel(string value)
     {

@@ -615,8 +615,19 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         return RedirectToPage();
     }
 
-    public async Task<IActionResult> OnPostRefreshMispWarninglistsAsync(CancellationToken cancellationToken)
+    public async Task<IActionResult> OnPostRefreshMispWarninglistsAsync(string[]? listId, string[]? mode, string[]? excludeExportIds, CancellationToken cancellationToken)
     {
+        if (listId is not null && mode is not null && listId.Length == mode.Length)
+        {
+            var exportSet = (excludeExportIds ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var selections = new List<(string ListId, string Mode, bool ExcludeFromExports)>(listId.Length);
+            for (var i = 0; i < listId.Length; i++)
+            {
+                if (MispWarninglistCatalog.Find(listId[i]) is null) continue;
+                selections.Add((listId[i], MispWarninglistModes.Normalize(mode[i]), exportSet.Contains(listId[i])));
+            }
+            MispWarninglistStore.SaveSettings(database, selections);
+        }
         if (warninglistUpdater is null)
         {
             Notice = "MISP Warninglists updater is unavailable.";
@@ -795,7 +806,7 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
         M365RefreshedUtc = IocExclusionSettings.Get(database, "m365_endpoints_refreshed_utc");
         M365RefreshError = IocExclusionSettings.Get(database, "m365_endpoints_error");
         MispWarninglists = MispWarninglistStore.ReadAllStates(database);
-        var effectiveEnrichment = iocEnrichmentService ?? new IocEnrichmentService(database, httpClients!, configuration ?? new ConfigurationBuilder().Build(), tlpPolicyService ?? new TlpPolicyService(database, configuration), Microsoft.Extensions.Logging.Abstractions.NullLogger<IocEnrichmentService>.Instance);
+        var effectiveEnrichment = iocEnrichmentService ?? new IocEnrichmentService(database, httpClients ?? NullHttpClientFactory.Instance, configuration ?? new ConfigurationBuilder().Build(), tlpPolicyService ?? new TlpPolicyService(database, configuration), Microsoft.Extensions.Logging.Abstractions.NullLogger<IocEnrichmentService>.Instance);
         IocEnrichmentProviders = effectiveEnrichment.ReadProviderStatuses();
         AutoEnrichIocsEnabled = IocEnrichmentStore.IsAutoEnrichmentEnabled(database);
         AutoEnrichIocsEnabledInput = AutoEnrichIocsEnabled;
@@ -849,3 +860,9 @@ public sealed class SettingsModel(AppDatabase database, AiModelSettingsService a
 }
 
 public sealed record AiProviderStatus(string Id, string DisplayName, bool Configured, string RetentionNote);
+
+file sealed class NullHttpClientFactory : IHttpClientFactory
+{
+    public static readonly NullHttpClientFactory Instance = new();
+    public HttpClient CreateClient(string name) => new();
+}

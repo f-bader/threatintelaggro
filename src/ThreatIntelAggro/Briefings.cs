@@ -389,7 +389,7 @@ public sealed class BriefingService(AppDatabase database, IBriefingWriter writer
         var allowedIocArticleIds = policy.ExcludeRestrictedFromRss
             ? allArticleIds.Where(id => !policy.BlocksRssExport(dbTlpById.GetValueOrDefault(id, TlpLevels.Clear))).ToArray()
             : allArticleIds;
-        var approved = IocIndex.Read(database, articleIds: allowedIocArticleIds)
+        var approved = IocIndex.Read(database, articleIds: allowedIocArticleIds, excludeWarninglistExportBlocks: true)
             .ToLookup(ioc => long.Parse(ioc.ArticleId, CultureInfo.InvariantCulture));
         var channel = new System.Xml.Linq.XElement("channel",
             new System.Xml.Linq.XElement("title", "Threat Intel Aggro Briefings"),

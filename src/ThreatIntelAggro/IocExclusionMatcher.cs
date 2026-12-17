@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -8,6 +9,9 @@ namespace ThreatIntelAggro;
 
 public sealed class IocExclusionMatcher
 {
+    private sealed record CachedMatcher(long Version, IocExclusionMatcher Matcher);
+    private static readonly ConditionalWeakTable<AppDatabase, CachedMatcher> Cache = new();
+
     private readonly RuleSet _excluded;
     private readonly WarninglistMatcher[] _warninglists;
 
@@ -18,6 +22,18 @@ public sealed class IocExclusionMatcher
     }
 
     public static IocExclusionMatcher Load(AppDatabase database)
+    {
+        var version = database.IocVersion;
+        if (Cache.TryGetValue(database, out var cached) && cached.Version == version)
+            return cached.Matcher;
+
+        var matcher = Build(database);
+        if (version == database.IocVersion)
+            Cache.AddOrUpdate(database, new CachedMatcher(version, matcher));
+        return matcher;
+    }
+
+    private static IocExclusionMatcher Build(AppDatabase database)
     {
         var rules = database.Query("SELECT value FROM ioc_exclusions").Select(x => x["value"] ?? "").ToList();
         var m365Enabled = database.Query("SELECT value FROM app_settings WHERE key='exclude_m365_endpoints'").FirstOrDefault()?["value"] == "true";
@@ -117,7 +133,6 @@ public sealed class IocExclusionMatcher
     private static string? ExtractDomain(string value)
     {
         var candidate = value;
-        if (candidate.StartsWith("www.", StringComparison.OrdinalIgnoreCase)) candidate = candidate[4..];
         if (Uri.TryCreate(candidate, UriKind.Absolute, out var absolute) && absolute.Scheme is "http" or "https") candidate = absolute.Host;
         else if (candidate.Contains('/') || candidate.Contains(':'))
         {
@@ -130,9 +145,24 @@ public sealed class IocExclusionMatcher
 
     private static bool TryExtractIp(string value, out IPAddress ip)
     {
+        ip = IPAddress.None;
         var candidate = value;
-        if (Uri.TryCreate(candidate, UriKind.Absolute, out var absolute) && absolute.Scheme is "http" or "https") candidate = absolute.Host;
-        return IPAddress.TryParse(candidate.Trim('[', ']'), out ip!);
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out var absolute) && absolute.Scheme is "http" or "https")
+        {
+            candidate = absolute.Host;
+        }
+        else if ((candidate.Contains(':') || candidate.Contains('/')) &&
+                 !(candidate.Contains(':') && IPAddress.TryParse(candidate.Trim('[', ']'), out _)))
+        {
+            if (Uri.TryCreate("https://" + candidate, UriKind.Absolute, out var withScheme))
+                candidate = withScheme.Host;
+        }
+
+        candidate = candidate.Trim('[', ']');
+        if (!candidate.Contains('.') && !candidate.Contains(':')) return false;
+        if (!IPAddress.TryParse(candidate, out ip!)) return false;
+        if (ip.AddressFamily == AddressFamily.InterNetwork && candidate.Count(c => c == '.') != 3) return false;
+        return true;
     }
 
     private static bool TryNetwork(string rule, out IPAddress network, out int prefix)

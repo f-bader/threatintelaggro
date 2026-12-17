@@ -414,6 +414,191 @@ public sealed class IocEnrichmentAndWarninglistsTests
         var enrichHit = Assert.Single(enrichedRecord.Enrichment!);
         Assert.Equal(IocEnrichmentVerdicts.Malicious, enrichHit.Verdict);
         Assert.Contains("AsyncRAT", enrichHit.Summary);
+
+        // Search by enrichment tag on IocsModel matches
+        var tagSearchPage = new IocsModel(db, enrichmentService, tlpPolicy) { Days = 30, Search = "c2", PageContext = new() };
+        tagSearchPage.OnGet();
+        Assert.Single(tagSearchPage.Records);
+
+        // Per-IOC OnPostEnrichAsync works cleanly
+        var articleId = long.Parse(enrichedRecord.ArticleId);
+        Assert.IsType<RedirectToPageResult>(await iocsPage.OnPostEnrichAsync(articleId, enrichedRecord.Type, enrichedRecord.Value, CancellationToken.None));
+    }
+
+    [Fact]
+    public void Matcher_handles_numeric_ports_ip_ports_www_prefixes_and_warninglist_types()
+    {
+        using var fixture = TempFixture.Create();
+        var db = fixture.Database;
+        var now = DateTimeOffset.UtcNow;
+
+        MispWarninglistStore.UpsertDownloadedList(db, "rfc5735",
+            new ParsedMispWarninglist("RFC 5735", "Special IPs", "cidr", "1", ["0.0.0.0/8", "10.0.0.0/8", "2001:db8::/32"]), now);
+        MispWarninglistStore.UpsertDownloadedList(db, "tranco10k",
+            new ParsedMispWarninglist("Tranco", "Top domains", "hostname", "1", ["benign.example", "www.specific.example"]), now);
+        MispWarninglistStore.SaveSettings(db, [
+            ("rfc5735", MispWarninglistModes.Exclude, false),
+            ("tranco10k", MispWarninglistModes.Warn, false)
+        ]);
+
+        var matcher = IocExclusionMatcher.Load(db);
+
+        // Integer ports and abbreviated IPv4s must not match 0.0.0.0/8
+        Assert.False(matcher.Excludes("port", "443", null));
+        Assert.False(matcher.Excludes("port", "8080", null));
+        Assert.False(matcher.Excludes("ip", "127.1", null));
+
+        // Unschemed ip:port, ip/path, IPv6 CIDR, and IPv4-mapped IPv6 match CIDRs
+        Assert.True(matcher.Excludes("ip", "10.20.30.40:8080", null));
+        Assert.True(matcher.Excludes("url", "10.20.30.40/payload.bin", null));
+        Assert.True(matcher.Excludes("ipv6", "2001:db8::42", null));
+        Assert.True(matcher.Excludes("ipv6", "::ffff:10.0.0.5", null));
+
+        // Hostname subdomain and www-prefixed rules match properly
+        Assert.NotEmpty(matcher.MatchWarninglists("domain", "sub.benign.example", null));
+        Assert.NotEmpty(matcher.MatchWarninglists("url", "https://www.benign.example/login", null));
+        Assert.NotEmpty(matcher.MatchWarninglists("domain", "www.specific.example", null));
+    }
+
+    [Fact]
+    public async Task Providers_validate_http_request_wiring_and_sanitize_permalinks()
+    {
+        var unsafeGn = GreyNoiseEnrichmentProvider.ParseResponse(
+            """{"ip":"8.8.8.8","noise":false,"riot":true,"classification":"benign","link":"javascript:alert(1)"}""",
+            "https://viz.greynoise.io/ip/8.8.8.8");
+        Assert.Equal("https://viz.greynoise.io/ip/8.8.8.8", unsafeGn.Permalink);
+
+        var unsafeUh = UrlhausEnrichmentProvider.ParseResponse(
+            """{"query_status":"ok","url_status":"online","urlhaus_reference":"data:text/html,evil"}""",
+            "https://urlhaus.abuse.ch/");
+        Assert.Equal("https://urlhaus.abuse.ch/", unsafeUh.Permalink);
+
+        var seen = new List<(string Method, string Url, string HeaderName, string? HeaderValue, string? Body)>();
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var body = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+            var url = req.RequestUri!.ToString();
+            var authHeader = req.Headers
+                .FirstOrDefault(h => h.Key is "x-apikey" or "Key" or "key" or "Auth-Key");
+            var header = (authHeader.Key ?? "none", authHeader.Value?.FirstOrDefault());
+            seen.Add((req.Method.Method, url, header.Item1, header.Item2, body));
+
+            if (url.Contains("mock.vt.local"))
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (url.Contains("mock.abuse.local"))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"data":{"abuseConfidenceScore":10,"totalReports":0,"isWhitelisted":false}}""", Encoding.UTF8, "application/json") };
+            if (url.Contains("mock.gn.local"))
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (url.Contains("mock.uh.local"))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"query_status":"no_results"}""", Encoding.UTF8, "application/json") };
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"query_status":"no_result"}""", Encoding.UTF8, "application/json") };
+        });
+
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["IocEnrichment:VirusTotal:ApiKey"] = "vt-k",
+            ["IocEnrichment:VirusTotal:BaseUrl"] = "https://mock.vt.local/v3",
+            ["IocEnrichment:AbuseIpDb:ApiKey"] = "ab-k",
+            ["IocEnrichment:AbuseIpDb:BaseUrl"] = "https://mock.abuse.local/v2",
+            ["IocEnrichment:GreyNoise:ApiKey"] = "gn-k",
+            ["IocEnrichment:GreyNoise:BaseUrl"] = "https://mock.gn.local/v3/community",
+            ["IocEnrichment:Urlhaus:AuthKey"] = "uh-k",
+            ["IocEnrichment:Urlhaus:BaseUrl"] = "https://mock.uh.local/v1",
+            ["IocEnrichment:ThreatFox:AuthKey"] = "tf-k",
+            ["IocEnrichment:ThreatFox:BaseUrl"] = "https://mock.tf.local/v1/"
+        }).Build();
+
+        using var client = new HttpClient(handler);
+        var ipKey = IocEnrichmentStore.Canonicalize("ipv4", "198.51.100.77");
+        var urlKey = IocEnrichmentStore.Canonicalize("url", "https://evil.example/drop");
+        var sha512Key = IocEnrichmentStore.Canonicalize("sha512", new string('a', 128));
+
+        Assert.False(new VirusTotalEnrichmentProvider().Supports(sha512Key));
+        Assert.False(new ThreatFoxEnrichmentProvider().Supports(sha512Key));
+
+        var vtRes = await new VirusTotalEnrichmentProvider().LookupAsync(client, config, urlKey, CancellationToken.None);
+        Assert.Equal(IocEnrichmentVerdicts.NotFound, vtRes.Verdict);
+
+        var abRes = await new AbuseIpDbEnrichmentProvider().LookupAsync(client, config, ipKey, CancellationToken.None);
+        Assert.Equal(IocEnrichmentVerdicts.Benign, abRes.Verdict);
+
+        var gnRes = await new GreyNoiseEnrichmentProvider().LookupAsync(client, config, ipKey, CancellationToken.None);
+        Assert.Equal(IocEnrichmentVerdicts.NotFound, gnRes.Verdict);
+
+        var uhRes = await new UrlhausEnrichmentProvider().LookupAsync(client, config, urlKey, CancellationToken.None);
+        Assert.Equal(IocEnrichmentVerdicts.NotFound, uhRes.Verdict);
+
+        var tfRes = await new ThreatFoxEnrichmentProvider().LookupAsync(client, config, ipKey, CancellationToken.None);
+        Assert.Equal(IocEnrichmentVerdicts.NotFound, tfRes.Verdict);
+
+        Assert.Contains(seen, s => s.HeaderName == "x-apikey" && s.HeaderValue == "vt-k" && s.Url.Contains("/urls/"));
+        Assert.Contains(seen, s => s.HeaderName == "Key" && s.HeaderValue == "ab-k" && s.Url.Contains("ipAddress=198.51.100.77"));
+        Assert.Contains(seen, s => s.HeaderName == "key" && s.HeaderValue == "gn-k" && s.Url.EndsWith("/198.51.100.77"));
+        Assert.Contains(seen, s => s.HeaderName == "Auth-Key" && s.HeaderValue == "uh-k" && (s.Body?.Contains("url=") ?? false));
+        Assert.Contains(seen, s => s.HeaderName == "Auth-Key" && s.HeaderValue == "tf-k" && (s.Body?.Contains("search_ioc") ?? false));
+    }
+
+    [Fact]
+    public async Task Worker_enriches_missing_provider_even_when_another_provider_is_cached_and_respects_briefing_rss_warninglists()
+    {
+        using var fixture = TempFixture.Create();
+        var db = fixture.Database;
+        var now = DateTimeOffset.UtcNow;
+
+        db.Execute("INSERT INTO articles(feed_title,title,url,summary,published_utc,first_seen_utc,ai_status,analysis_json,evidence_verified,tlp) VALUES(?,?,?,?,?,?,?,?,1,?)",
+            "Feed", "Briefing & Worker", "https://example.test/w1", "Summary", now.ToString("O"), now.ToString("O"), "analyzed",
+            """
+            {
+              "iocs":[
+                {"type":"ipv4","value":"104.16.132.229","normalized_value":"104.16.132.229","role":"malicious","context":"CF IP","confidence":"high","basis":"source_reported"},
+                {"type":"domain","value":"partial-cache.example","normalized_value":"partial-cache.example","role":"suspicious","context":"Needs second provider","confidence":"medium","basis":"source_reported"}
+              ]
+            }
+            """,
+            TlpLevels.Clear);
+        var articleId = long.Parse(db.Query("SELECT id FROM articles LIMIT 1").Single()["id"]!);
+        IocIndex.Approve(db, articleId, "ipv4", "104.16.132.229");
+
+        // Cloudflare warninglist with ExcludeFromExports=true suppresses 104.16.132.229 from Briefing RSS
+        MispWarninglistStore.UpsertDownloadedList(db, "cloudflare",
+            new ParsedMispWarninglist("Cloudflare", "CF CIDRs", "cidr", "1", ["104.16.0.0/13"]), now);
+        MispWarninglistStore.SaveSettings(db, [("cloudflare", MispWarninglistModes.Warn, true)]);
+
+        db.Execute("INSERT INTO briefings(window_start_utc,window_end_utc,created_utc,title,executive_summary,detection_summary,ioc_summary,article_ids_json,article_snapshot_json,markdown) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            now.AddDays(-1).ToString("O"), now.ToString("O"), now.ToString("O"), "Daily", "Exec", "Det", "IOC",
+            $"[{articleId}]", "[]", "md");
+
+        var rss = new BriefingService(db, new StubBriefingWriter()).ReadRss("https://aggro.example");
+        Assert.DoesNotContain("104.16.132.229", rss);
+
+        // Pre-cache VirusTotal for partial-cache.example; worker should still query ThreatFox
+        var key = IocEnrichmentStore.Canonicalize("domain", "partial-cache.example");
+        IocEnrichmentStore.Upsert(db, key, IocEnrichmentProviderIds.VirusTotal,
+            new ProviderEnrichmentResult(IocEnrichmentVerdicts.Benign, "clean", 0, 0, 0, null, [], "https://vt.example", "{}"),
+            now, now.AddHours(12));
+
+        var queriedThreatFox = false;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            if (req.RequestUri!.ToString().Contains("mock.tf.local")) queriedThreatFox = true;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"query_status":"no_result"}""", Encoding.UTF8, "application/json") };
+        });
+
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["IocEnrichment:VirusTotal:ApiKey"] = "vt-k",
+            ["IocEnrichment:VirusTotal:BaseUrl"] = "https://mock.vt.local/v3",
+            ["IocEnrichment:ThreatFox:AuthKey"] = "tf-k",
+            ["IocEnrichment:ThreatFox:BaseUrl"] = "https://mock.tf.local/v1/"
+        }).Build();
+
+        IocEnrichmentStore.SetAutoEnrichmentEnabled(db, true);
+        var tlpPolicy = new TlpPolicyService(db, config);
+        var service = new IocEnrichmentService(db, new SingleClientFactory(new HttpClient(handler)), config, tlpPolicy, NullLogger<IocEnrichmentService>.Instance);
+        var worker = new IocEnrichmentWorker(db, service, tlpPolicy, NullLogger<IocEnrichmentWorker>.Instance);
+
+        await worker.RunCycleAsync(CancellationToken.None);
+        Assert.True(queriedThreatFox);
     }
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler

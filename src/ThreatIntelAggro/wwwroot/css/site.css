@@ -1426,7 +1426,7 @@ h2 { margin: 3px 0 0; color: #dbe2e9; font: 700 16px var(--sans); letter-spacing
 .ioc-enrichment-list li small { color: #80909e; font-size: 9px; }
 .ioc-enrichment-list li code { color: #9ad8e2; }
 .ioc-enrichment-list li .small-action { margin-left: auto; }
-.ioc-enrich-error { color: #e49aa2 !important; overflow-wrap: anywhere; }
+.ioc-enrich-error { color: #e49aa2 !important; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
 
 .warninglist-settings-panel, .ioc-enrichment-settings-panel { padding-bottom: 16px; }
 .warninglist-settings-panel .panel-head .eyebrow, .ioc-enrichment-settings-panel .panel-head .eyebrow { color: #83d5e2; }
