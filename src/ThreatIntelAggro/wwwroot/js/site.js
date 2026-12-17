@@ -49,6 +49,7 @@
         const allSelectedEligible = selectedItems.length > 0 && selectedItems.every(item => {
           if (button.dataset.selectionAction === 'classify') return item.dataset.actionable === 'false';
           if (button.dataset.selectionAction === 'approve') return item.dataset.actionable === 'true' && item.dataset.approved === 'false';
+          if (button.dataset.selectionAction === 'enrich') return item.dataset.enrichable === 'true';
           return button.dataset.selectionAction === 'dismiss';
         });
         button.disabled = !allSelectedEligible || (button.dataset.selectionAction === 'classify' && role?.value === '');
@@ -134,8 +135,9 @@ document.addEventListener('submit', async event => {
   panel.querySelector('[data-review-error]')?.remove();
   document.dispatchEvent(new Event('review-action-starting'));
   panel.setAttribute('aria-busy', 'true');
+  const actionUrl = button?.getAttribute('formaction') ? button.formAction : form.action;
   try {
-    const response = await fetch(form.action, {
+    const response = await fetch(actionUrl, {
       method: 'POST',
       body: payload,
       headers: { 'X-Review-Fragment': name }

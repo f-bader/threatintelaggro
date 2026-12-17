@@ -193,6 +193,38 @@ public sealed class AppDatabase : IDisposable
                 );
                 CREATE INDEX IF NOT EXISTS ix_ai_usage_events_occurred ON ai_usage_events(occurred_utc DESC);
                 CREATE INDEX IF NOT EXISTS ix_ai_usage_events_stage ON ai_usage_events(stage_category, occurred_utc DESC);
+                CREATE TABLE IF NOT EXISTS ioc_enrichment_cache (
+                    indicator_type TEXT NOT NULL,
+                    normalized_value TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    malicious_count INTEGER NOT NULL DEFAULT 0,
+                    suspicious_count INTEGER NOT NULL DEFAULT 0,
+                    sightings_count INTEGER NOT NULL DEFAULT 0,
+                    confidence_score INTEGER,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    permalink TEXT NOT NULL DEFAULT '',
+                    raw_summary_json TEXT NOT NULL DEFAULT '{}',
+                    checked_utc TEXT NOT NULL,
+                    expires_utc TEXT NOT NULL,
+                    last_error TEXT,
+                    PRIMARY KEY(indicator_type, normalized_value, provider)
+                );
+                CREATE INDEX IF NOT EXISTS ix_ioc_enrichment_lookup ON ioc_enrichment_cache(normalized_value, checked_utc DESC);
+                CREATE TABLE IF NOT EXISTS misp_warninglists (
+                    list_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    matching_type TEXT NOT NULL DEFAULT 'cidr',
+                    mode TEXT NOT NULL DEFAULT 'off' CHECK(mode IN ('off','warn','exclude')),
+                    exclude_from_exports INTEGER NOT NULL DEFAULT 0,
+                    entries_json TEXT NOT NULL DEFAULT '[]',
+                    entry_count INTEGER NOT NULL DEFAULT 0,
+                    version TEXT NOT NULL DEFAULT '',
+                    refreshed_utc TEXT,
+                    last_error TEXT
+                );
                 """);
             // Upgrade databases created by earlier local builds.
             foreach (var migration in new[] {
@@ -343,6 +375,13 @@ public sealed class AppDatabase : IDisposable
                 };
                 Exec($"CREATE TRIGGER IF NOT EXISTS ioc_count_{table}_{operation} AFTER {operation} ON {table} {condition} BEGIN {bump} END;");
             }
+        }
+        foreach (var operation in new[] { "INSERT", "UPDATE", "DELETE" })
+        {
+            var condition = operation == "UPDATE"
+                ? "WHEN (OLD.mode IS NOT NEW.mode OR OLD.exclude_from_exports IS NOT NEW.exclude_from_exports OR OLD.entries_json IS NOT NEW.entries_json)"
+                : "";
+            Exec($"CREATE TRIGGER IF NOT EXISTS ioc_count_misp_warninglists_{operation} AFTER {operation} ON misp_warninglists {condition} BEGIN {bump} END;");
         }
     }
 

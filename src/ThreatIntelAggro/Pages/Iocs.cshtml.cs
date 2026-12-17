@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace ThreatIntelAggro.Pages;
 
-public sealed class IocsModel(AppDatabase database) : PageModel
+public sealed class IocsModel(AppDatabase database, IocEnrichmentService? enrichmentService = null, TlpPolicyService? tlpPolicyService = null) : PageModel
 {
     public IReadOnlyList<IocRecord> Records { get; private set; } = [];
     public string[] Vendors { get; private set; } = [];
@@ -17,12 +17,16 @@ public sealed class IocsModel(AppDatabase database) : PageModel
     public string ApiExampleUrl { get; private set; } = "/api/iocs?days=30";
     public TlpPolicySettings TlpPolicy { get; private set; } = new();
     public IocExpiryDays ExpiryDays { get; private set; } = ExpirySettings.ReadDefaults();
+    public bool HasActiveEnrichmentProviders { get; private set; }
     public int TotalInRange { get; private set; }
     public int ArchivedCount { get; private set; }
     public int ExcludedCount { get; private set; }
     public int ExpiredCount { get; private set; }
     public int ContextCount { get; private set; }
     public int PendingCount { get; private set; }
+    public int WarninglistHitCount { get; private set; }
+    public int EnrichedCount { get; private set; }
+    [TempData] public string? Notice { get; set; }
     [BindProperty(SupportsGet = true)] public int Days { get; set; } = 30;
     [BindProperty(SupportsGet = true)] public string? Vendor { get; set; }
     [BindProperty(SupportsGet = true)] public string? Industry { get; set; }
@@ -40,7 +44,7 @@ public sealed class IocsModel(AppDatabase database) : PageModel
     {
         Load();
         var builder = new StringBuilder("type,value,normalized_value,approval,expires_utc,role,tlp,context,confidence,basis,article_title,article_url,article_date,vendors,industries,mitre\r\n");
-        foreach (var ioc in Records.Where(ioc => IocIndex.IsActionableRole(ioc.Role) && !TlpPolicy.BlocksCsvExport(ioc.ArticleTlp)))
+        foreach (var ioc in Records.Where(ioc => IocIndex.IsActionableRole(ioc.Role) && !TlpPolicy.BlocksCsvExport(ioc.ArticleTlp) && !(ioc.Warninglists?.Any(w => w.ExcludeFromExports) ?? false)))
         {
             var row = new[] { ioc.Type, ioc.Value, ioc.NormalizedValue ?? "", ioc.Approved ? "approved" : "unapproved", ioc.ExpiresUtc?.ToString("O") ?? "", ioc.Role, ioc.ArticleTlp, ioc.Context, ioc.Confidence, ioc.Basis, ioc.ArticleTitle, ioc.ArticleUrl, ioc.ArticleDate, string.Join("; ", ioc.Vendors), string.Join("; ", ioc.Industries), string.Join("; ", ioc.Mitre) };
             builder.AppendJoin(',', row.Select(Csv)).Append("\r\n");
@@ -55,10 +59,11 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         Approval = Approval is "approved" or "pending" ? Approval : "all";
         Classification = Classification is "suspicious" or "malicious" or "context" ? Classification : "all";
         Tlp = TlpLevels.IsValid(Tlp) ? TlpLevels.Normalize(Tlp) : null;
-        TlpPolicy = new TlpPolicyService(database).Read();
+        TlpPolicy = (tlpPolicyService ?? new TlpPolicyService(database)).Read();
         ExpiryDays = ExpirySettings.Read(database);
+        HasActiveEnrichmentProviders = enrichmentService?.HasAnyActiveProvider() ?? false;
         var archived = State == "archived";
-        var all = IocIndex.Read(database, Days, includeUnapproved: true, includeNonActionable: true, includeFiltered: true);
+        var all = IocIndex.Read(database, Days, includeUnapproved: true, includeNonActionable: true, includeFiltered: true, includeEnrichment: true);
         TotalInRange = all.Count;
         ArchivedCount = all.Count(x => x.Archived);
         ExcludedCount = all.Count(x => x.Excluded);
@@ -66,6 +71,8 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         ContextCount = all.Count(x => !IocIndex.IsActionableRole(x.Role));
         PendingCount = all.Count(x => !x.Approved);
         var visible = all.Where(x => !x.Excluded && !x.Expired && x.Archived == archived).ToArray();
+        WarninglistHitCount = visible.Count(x => x.Warninglists is { Length: > 0 });
+        EnrichedCount = visible.Count(x => x.Enrichment is { Length: > 0 });
         Classifications = new[] { "malicious", "suspicious", "context" }.Where(c => c == Classification || visible.Any(x => IocIndex.MatchesClassification(x.Role, c) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && Matches(x.ArticleTlp, Tlp) && MatchesSearch(x, Search))).ToArray();
         Tlps = TlpLevels.All.Where(t => t == Tlp || visible.Any(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Vendors, Vendor) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && x.ArticleTlp.Equals(t, StringComparison.OrdinalIgnoreCase) && MatchesSearch(x, Search))).ToArray();
         Vendors = FacetValues(visible.Where(x => IocIndex.MatchesClassification(x.Role, Classification) && MatchesApproval(x) && Contains(x.Industries, Industry) && Matches(x.Type, Type) && Matches(x.ArticleTlp, Tlp) && MatchesSearch(x, Search)).SelectMany(x => x.Vendors));
@@ -176,6 +183,68 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         return RedirectToPage(new { days = Days, vendor = Vendor, industry = Industry, type = Type, search = Search, state = State, approval = Approval, classification = Classification, tlp = Tlp, includeUnapproved = IncludeUnapproved });
     }
 
+    public async Task<IActionResult> OnPostEnrichAsync(long articleId, string iocType, string iocValue, CancellationToken cancellationToken)
+    {
+        if (enrichmentService is null)
+        {
+            Notice = "External IOC enrichment service is unavailable.";
+            return RedirectToCurrentView();
+        }
+        var target = IocIndex.Read(database, includeUnapproved: true, includeNonActionable: true, includeFiltered: true, articleIds: [articleId])
+            .FirstOrDefault(x => x.Type.Equals(iocType, StringComparison.Ordinal) && x.Value.Equals(iocValue, StringComparison.Ordinal));
+        if (target is null)
+        {
+            Notice = "Indicator could not be found for enrichment.";
+            return RedirectToCurrentView();
+        }
+        var outcome = await enrichmentService.EnrichIndicatorAsync(
+            new IocEnrichmentTarget(target.Type, target.Value, target.NormalizedValue, target.ArticleTlp),
+            forceRefresh: true,
+            cancellationToken);
+        Notice = outcome.Message;
+        return RedirectToCurrentView();
+    }
+
+    public async Task<IActionResult> OnPostBulkEnrichAsync(string[]? selection, CancellationToken cancellationToken)
+    {
+        if (enrichmentService is null)
+        {
+            Notice = "External IOC enrichment service is unavailable.";
+            return RedirectToCurrentView();
+        }
+        if (selection is null || selection.Length is < 1 or > 500) return BadRequest("Select 1–500 indicators.");
+
+        var selected = new List<BulkIndicator>();
+        try
+        {
+            foreach (var token in selection)
+            {
+                if (token.Length > 4096) return BadRequest("Invalid selection.");
+                var item = JsonSerializer.Deserialize<BulkIndicator>(Convert.FromBase64String(token));
+                if (item is null || item.ArticleId <= 0 || string.IsNullOrWhiteSpace(item.Type) || string.IsNullOrWhiteSpace(item.Value)) return BadRequest("Invalid selection.");
+                selected.Add(item);
+            }
+        }
+        catch (Exception ex) when (ex is FormatException or JsonException) { return BadRequest("Invalid selection."); }
+
+        var current = IocIndex.Read(database, includeUnapproved: true, includeNonActionable: true)
+            .GroupBy(ioc => IocIndex.DismissalKey(ioc.ArticleId, ioc.Type, ioc.Value), StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+
+        var targets = new List<IocEnrichmentTarget>(selected.Count);
+        foreach (var item in selected)
+        {
+            var key = IocIndex.DismissalKey(item.ArticleId.ToString(System.Globalization.CultureInfo.InvariantCulture), item.Type, item.Value);
+            if (!current.TryGetValue(key, out var ioc))
+                return BadRequest("A selected indicator is no longer available for this action.");
+            targets.Add(new IocEnrichmentTarget(ioc.Type, ioc.Value, ioc.NormalizedValue, ioc.ArticleTlp));
+        }
+
+        var outcome = await enrichmentService.EnrichBatchAsync(targets, forceRefresh: false, cancellationToken);
+        Notice = outcome.Message;
+        return RedirectToCurrentView();
+    }
+
     private IActionResult SaveApproval(long articleId, string iocType, string iocValue)
     {
         IocIndex.Approve(database, articleId, iocType, iocValue);
@@ -242,10 +311,29 @@ public sealed class IocsModel(AppDatabase database) : PageModel
         .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
         .ToArray();
 
+    public bool CanEnrich(IocRecord ioc) =>
+        HasActiveEnrichmentProviders &&
+        !TlpPolicy.BlocksExternalIocEnrichment(ioc.ArticleTlp) &&
+        (enrichmentService?.HasSupportingActiveProvider(ioc.Type, ioc.Value, ioc.NormalizedValue) ?? false);
+
+    public bool IsEnrichmentBlockedByTlp(IocRecord ioc) =>
+        HasActiveEnrichmentProviders &&
+        TlpPolicy.BlocksExternalIocEnrichment(ioc.ArticleTlp) &&
+        (enrichmentService?.HasSupportingActiveProvider(ioc.Type, ioc.Value, ioc.NormalizedValue) ?? false);
+
+    public IocEnrichmentRecord? PrimaryEnrichment(IocRecord ioc)
+    {
+        if (ioc.Enrichment is not { Length: > 0 }) return null;
+        return ioc.Enrichment
+            .OrderByDescending(e => IocEnrichmentVerdicts.SeverityRank(e.Verdict))
+            .ThenBy(e => e.ProviderDisplayName, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault();
+    }
+
     private bool MatchesApproval(IocRecord record) => Approval switch { "approved" => record.Approved, "pending" => !record.Approved, _ => true };
     private static bool Matches(string value, string? selected) => string.IsNullOrWhiteSpace(selected) || value.Equals(selected, StringComparison.OrdinalIgnoreCase);
     private static bool Contains(IEnumerable<string> values, string? selected) => string.IsNullOrWhiteSpace(selected) || values.Any(x => x.Equals(selected, StringComparison.OrdinalIgnoreCase));
-    private static bool MatchesSearch(IocRecord x, string? search) => string.IsNullOrWhiteSpace(search) || string.Join(' ', x.Type, x.Value, x.NormalizedValue, x.Role, x.Context, x.ArticleTitle, string.Join(' ', x.Vendors), string.Join(' ', x.Industries), string.Join(' ', x.Mitre)).Contains(search, StringComparison.OrdinalIgnoreCase);
+    private static bool MatchesSearch(IocRecord x, string? search) => string.IsNullOrWhiteSpace(search) || string.Join(' ', x.Type, x.Value, x.NormalizedValue, x.Role, x.Context, x.ArticleTitle, string.Join(' ', x.Vendors), string.Join(' ', x.Industries), string.Join(' ', x.Mitre), string.Join(' ', x.Warninglists?.Select(w => w.Name) ?? []), string.Join(' ', x.Enrichment?.Select(e => $"{e.ProviderDisplayName} {e.Verdict} {e.Summary}") ?? [])).Contains(search, StringComparison.OrdinalIgnoreCase);
 
     public string IndustryLabel(string value)
     {

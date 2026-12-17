@@ -12,6 +12,7 @@
 }
 <div data-filter-panel="iocs">
 <section class="panel" data-review-panel="iocs" data-review-count="@(fragment ? IocCountCache.GetCount() : 0)">
+ @if (!string.IsNullOrWhiteSpace(Model.Notice)) { <div class="notice">@Model.Notice</div> }
  <div class="panel-head"><div><div class="eyebrow">PUBLISHED IN THE LAST @Model.Days DAYS</div><h2>@(Model.State == "archived" ? "Archived indicators" : "Indicators") <span class="count-chip">@Model.Records.Count</span></h2></div><div class="ioc-head-actions"><a class="button button-secondary" asp-page-handler="Csv" asp-route-days="@Model.Days" asp-route-vendor="@Model.Vendor" asp-route-industry="@Model.Industry" asp-route-type="@Model.Type" asp-route-search="@Model.Search" asp-route-state="@Model.State" asp-route-approval="@Model.Approval" asp-route-classification="@Model.Classification" asp-route-tlp="@Model.Tlp">DOWNLOAD CSV ↓</a><a class="button button-secondary" asp-page="/Iocs" asp-route-days="@Model.Days" asp-route-vendor="@Model.Vendor" asp-route-industry="@Model.Industry" asp-route-type="@Model.Type" asp-route-search="@Model.Search" asp-route-approval="@Model.Approval" asp-route-classification="@Model.Classification" asp-route-tlp="@Model.Tlp" asp-route-state="@(Model.State == "archived" ? "active" : "archived")">@(Model.State == "archived" ? "ACTIVE INDICATORS" : "ARCHIVE")</a></div></div>
  <form method="get" class="ioc-filters" id="ioc-filter-form" data-fragment-filter data-filter-auto>
   <input type="hidden" name="state" value="@Model.State"/>
@@ -24,7 +25,7 @@
   <label>Approval<select name="approval"><option value="all" selected="@(Model.Approval == "all")">All indicators</option><option value="pending" selected="@(Model.Approval == "pending")">Needs approval</option><option value="approved" selected="@(Model.Approval == "approved")">Approved only</option></select></label>
   <label class="ioc-search">Search<input name="search" value="@Model.Search" placeholder="Value, context, article…"/></label><label class="ioc-api-toggle"><input type="checkbox" name="includeUnapproved" value="true" checked="@(Model.IncludeUnapproved)"/><span>Include unapproved in API example</span></label><span class="ioc-auto-apply"><i></i> AUTO APPLY</span>
  </form>
- <div class="ioc-review-summary"><strong>Within this time range: @Model.TotalInRange total</strong><span>@Model.ContextCount context only</span><span>@Model.PendingCount unapproved</span><span>@Model.ExpiredCount expired</span><span>@Model.ExcludedCount excluded</span><span>@Model.ArchivedCount archived</span><small>Counts can overlap and do not reflect the other filters.</small></div>
+ <div class="ioc-review-summary"><strong>Within this time range: @Model.TotalInRange total</strong><span>@Model.ContextCount context only</span><span>@Model.PendingCount unapproved</span><span>@Model.ExpiredCount expired</span><span>@Model.ExcludedCount excluded</span><span>@Model.ArchivedCount archived</span>@if (Model.WarninglistHitCount > 0) { <span>@Model.WarninglistHitCount warninglist hit@(Model.WarninglistHitCount == 1 ? "" : "s")</span> }@if (Model.EnrichedCount > 0) { <span>@Model.EnrichedCount enriched</span> }<small>Counts can overlap and do not reflect the other filters.</small></div>
  @if (Model.State != "archived" && Model.Records.Count > 0) {
   <form id="bulk-classify-form" method="post" data-review-action asp-page-handler="BulkReview" class="ioc-bulk-review" data-bulk-selection>
    <partial name="_IocFilterFields" model="Model"/>
@@ -33,36 +34,82 @@
    <label>Classify selected<select name="bulkRole" data-selection-role aria-label="Classification for selected indicators"><option value="">Choose classification…</option><option value="suspicious">Suspicious</option><option value="malicious">Malicious</option></select></label>
    <button class="small-action approve-ioc" data-selection-action="classify" type="submit" name="operation" value="classify" disabled>CLASSIFY SELECTED</button>
    <button class="small-action approve-ioc" data-selection-action="approve" type="submit" name="operation" value="approve" disabled>APPROVE SELECTED</button>
+   @if (Model.HasActiveEnrichmentProviders) { <button class="small-action" data-selection-action="enrich" type="submit" asp-page-handler="BulkEnrich" disabled>ENRICH SELECTED</button> }
    <button class="small-action" data-selection-action="dismiss" type="submit" name="operation" value="dismiss" disabled>DISMISS SELECTED</button>
-   <small>Classify context-only IOCs; approve unapproved suspicious or malicious IOCs; dismiss any selected items. Existing approvals are retained when classifying.</small>
+   <small>Classify context-only IOCs; approve unapproved suspicious or malicious IOCs;@(Model.HasActiveEnrichmentProviders ? " enrich TLP-eligible indicators;" : "") dismiss any selected items. Existing approvals are retained when classifying.</small>
   </form>
  }
  @if (Model.Records.Count == 0) { <div class="empty-state"><div class="empty-icon">⌁</div><h3>No indicators match</h3><p>Try a wider time range or clear one of the filters.</p></div> }
  <div class="ioc-list">
  @foreach (var ioc in Model.Records) {
   var actionable = IocIndex.IsActionableRole(ioc.Role);
+  var canEnrich = Model.CanEnrich(ioc);
+  var enrichmentBlockedByTlp = Model.IsEnrichmentBlockedByTlp(ioc);
+  var warninglists = ioc.Warninglists ?? [];
+  var enrichments = ioc.Enrichment ?? [];
   var roleClass = IocIndex.MatchesClassification(ioc.Role, "suspicious") ? "ioc-role-suspicious" : IocIndex.MatchesClassification(ioc.Role, "malicious") ? "ioc-role-malicious" : "ioc-role-context";
   <article class="ioc-row" data-review-key="@IocsModel.BulkToken(ioc)">
-   <div class="ioc-type">@if (Model.State != "archived") { <label class="ioc-select"><input type="checkbox" data-selection-item data-actionable="@actionable.ToString().ToLowerInvariant()" data-approved="@ioc.Approved.ToString().ToLowerInvariant()" name="selection" form="bulk-classify-form" value="@IocsModel.BulkToken(ioc)" aria-label="Select indicator: @ioc.Value"/><span class="ioc-selection-marker" aria-hidden="true"></span><span class="sr-only">Select indicator: @ioc.Value</span></label> } else { <span class="ioc-selection-spacer" aria-hidden="true"></span> }<span class="ioc-type-label">@ioc.Type</span></div>
+   <div class="ioc-type">@if (Model.State != "archived") { <label class="ioc-select"><input type="checkbox" data-selection-item data-actionable="@actionable.ToString().ToLowerInvariant()" data-approved="@ioc.Approved.ToString().ToLowerInvariant()" data-enrichable="@canEnrich.ToString().ToLowerInvariant()" name="selection" form="bulk-classify-form" value="@IocsModel.BulkToken(ioc)" aria-label="Select indicator: @ioc.Value"/><span class="ioc-selection-marker" aria-hidden="true"></span><span class="sr-only">Select indicator: @ioc.Value</span></label> } else { <span class="ioc-selection-spacer" aria-hidden="true"></span> }<span class="ioc-type-label">@ioc.Type</span></div>
    <div class="ioc-main">
     <h3><code>@ioc.Value</code>@if (!string.IsNullOrWhiteSpace(ioc.NormalizedValue) && ioc.NormalizedValue != ioc.Value) { <small>Normalized: <code>@ioc.NormalizedValue</code></small> }</h3>
     <p>@ioc.Context</p>
-    <div class="ioc-tags"><span class="tlp-badge @TlpLevels.CssClass(ioc.ArticleTlp)" title="@TlpLevels.Description(ioc.ArticleTlp)">@ioc.ArticleTlp</span>@if (!string.IsNullOrWhiteSpace(ioc.Role)) { <span class="ioc-role @roleClass">@ioc.Role</span> }@if (ioc.OriginalRole is not null) { <span>Original role · @(string.IsNullOrWhiteSpace(ioc.OriginalRole) ? "unlabeled" : ioc.OriginalRole)</span> }@foreach (var vendor in ioc.Vendors) { <span>Vendor · @vendor</span> }@foreach (var industry in ioc.Industries) { <span>Industry · @industry</span> }@foreach (var mitre in ioc.Mitre) { <span>MITRE · @mitre</span> }</div>
+    <div class="ioc-tags"><span class="tlp-badge @TlpLevels.CssClass(ioc.ArticleTlp)" title="@TlpLevels.Description(ioc.ArticleTlp)">@ioc.ArticleTlp</span>@if (!string.IsNullOrWhiteSpace(ioc.Role)) { <span class="ioc-role @roleClass">@ioc.Role</span> }@if (ioc.OriginalRole is not null) { <span>Original role · @(string.IsNullOrWhiteSpace(ioc.OriginalRole) ? "unlabeled" : ioc.OriginalRole)</span> }@foreach (var hit in warninglists) { <span class="ioc-warninglist-badge" title="MISP Warninglist: @hit.Name@(hit.ExcludeFromExports ? " (excluded from API/CSV)" : "")">WARNINGLIST · @hit.Name</span> }@foreach (var item in enrichments) { <span class="ioc-enrich-badge @IocEnrichmentVerdicts.CssClass(item.Verdict)" title="@item.ProviderDisplayName: @item.Summary">@item.ProviderDisplayName.ToUpperInvariant() · @IocEnrichmentVerdicts.DisplayLabel(item.Verdict)</span> }@foreach (var vendor in ioc.Vendors) { <span>Vendor · @vendor</span> }@foreach (var industry in ioc.Industries) { <span>Industry · @industry</span> }@foreach (var mitre in ioc.Mitre) { <span>MITRE · @mitre</span> }</div>
     @{
       var rawValue = ioc.NormalizedValue ?? ioc.Value;
       var defanged = Model.DefangedValue(ioc);
       var exclusionRule = Model.ExclusionCandidate(ioc);
     }
     <div class="ioc-links"><button class="small-action" type="button" data-copy-value="@rawValue">COPY</button>@if (!string.Equals(defanged, rawValue, StringComparison.Ordinal)) { <button class="small-action" type="button" data-copy-value="@defanged">COPY DEFANGED</button> }@if (AdHocDocumentParser.IsSyntheticUrl(ioc.ArticleUrl)) { <span class="small-action ioc-article-link">@ioc.ArticleTitle</span> } else { <a class="small-action ioc-article-link" href="@ioc.ArticleUrl" target="_blank" rel="noopener noreferrer">@ioc.ArticleTitle ↗</a> }@if (Model.VirusTotalUrl(ioc) is string vtUrl) { <a class="small-action" href="@vtUrl" target="_blank" rel="noopener noreferrer">OPEN IN VIRUSTOTAL ↗</a> }</div>
+    @if (warninglists.Length > 0 || enrichments.Length > 0) {
+     var summaryParts = new List<string> { "EXTERNAL CONTEXT" };
+     if (enrichments.Length > 0) summaryParts.Add($"{enrichments.Length} PROVIDER{(enrichments.Length == 1 ? "" : "S")}");
+     if (warninglists.Length > 0) summaryParts.Add($"{warninglists.Length} WARNINGLIST{(warninglists.Length == 1 ? "" : "S")}");
+     <details class="ioc-enrichment-details">
+      <summary>@string.Join(" · ", summaryParts)</summary>
+      <div class="ioc-enrichment-panel">
+       @if (warninglists.Length > 0) {
+        <div class="ioc-enrichment-section">
+         <div class="eyebrow">MISP WARNINGLIST HITS</div>
+         <ul class="ioc-enrichment-list">
+          @foreach (var hit in warninglists) {
+           <li><span class="ioc-warninglist-badge">WARNINGLIST</span><strong>@hit.Name</strong><code>@hit.ListId</code><small>@(hit.ExcludeFromExports ? "Warn in UI · excluded from API & CSV" : "Warn in UI · included in exports")</small></li>
+          }
+         </ul>
+        </div>
+       }
+       @if (enrichments.Length > 0) {
+        <div class="ioc-enrichment-section">
+         <div class="eyebrow">CACHED PROVIDER VERDICTS (SUPPLEMENTAL)</div>
+         <ul class="ioc-enrichment-list">
+          @foreach (var item in enrichments) {
+           <li>
+            <span class="ioc-enrich-badge @IocEnrichmentVerdicts.CssClass(item.Verdict)">@IocEnrichmentVerdicts.DisplayLabel(item.Verdict)</span>
+            <strong>@item.ProviderDisplayName</strong>
+            @if (!string.IsNullOrWhiteSpace(item.Summary)) { <span>@item.Summary</span> }
+            @if (item.SightingsCount > 0) { <small>@item.SightingsCount sighting@(item.SightingsCount == 1 ? "" : "s")</small> }
+            @if (item.Tags.Length > 0) { <small>Tags: @string.Join(", ", item.Tags.Take(6))</small> }
+            @if (DateTimeOffset.TryParse(item.CheckedUtc, out var checkedAt)) { <small title="Expires @item.ExpiresUtc">Checked @checkedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm")</small> }
+            @if (!string.IsNullOrWhiteSpace(item.LastError)) { <small class="ioc-enrich-error">@item.LastError</small> }
+            @if (!string.IsNullOrWhiteSpace(item.Permalink)) { <a class="small-action" href="@item.Permalink" target="_blank" rel="noopener noreferrer">VIEW ↗</a> }
+           </li>
+          }
+         </ul>
+        </div>
+       }
+      </div>
+     </details>
+    }
    </div>
    <div class="ioc-confidence">
     <div class="ioc-status-line"><span class="ioc-approval @(actionable ? (ioc.Approved ? "approved" : "pending") : "pending")">@(actionable ? (ioc.Approved ? "APPROVED" : "NEEDS APPROVAL") : "CONTEXT ONLY")</span></div>
     @if (!actionable) { <small class="ioc-status-note">@(ioc.Approved ? "Previously approved: classification makes it eligible for the API." : "Excluded from API and CSV until classified.")</small> }
+    @if (enrichmentBlockedByTlp) { <small class="ioc-status-note">External enrichment blocked by TLP (@ioc.ArticleTlp).</small> }
     <div class="ioc-dates">@if (ioc.ExpiresUtc is DateTimeOffset expiry) { <small title="Expires @expiry.ToLocalTime().ToString("dd MMM yyyy")">Active until @expiry.ToLocalTime().ToString("dd MMM yyyy")</small> } else { <small>No automatic expiry</small> }<small>@(DateTimeOffset.TryParse(ioc.ArticleDate, out var published) ? published.ToLocalTime().ToString("dd MMM yyyy") : "Date unknown")</small></div>
     <div class="ioc-row-actions">
      @if (Model.State == "archived") {
       <form method="post" data-review-action asp-page-handler="Restore"><input type="hidden" name="articleId" value="@ioc.ArticleId"/><input type="hidden" name="iocType" value="@ioc.Type"/><input type="hidden" name="iocValue" value="@ioc.Value"/><partial name="_IocFilterFields" model="Model"/><button class="small-action" type="submit">RESTORE</button></form>
      } else {
+      @if (canEnrich) { <form method="post" data-review-action asp-page-handler="Enrich"><input type="hidden" name="articleId" value="@ioc.ArticleId"/><input type="hidden" name="iocType" value="@ioc.Type"/><input type="hidden" name="iocValue" value="@ioc.Value"/><partial name="_IocFilterFields" model="Model"/><button class="small-action" type="submit">@(enrichments.Length > 0 ? "REFRESH ENRICHMENT" : "ENRICH")</button></form> }
       @if (!actionable) { <form method="post" data-review-action asp-page-handler="Classify" class="ioc-classify"><input type="hidden" name="articleId" value="@ioc.ArticleId"/><input type="hidden" name="iocType" value="@ioc.Type"/><input type="hidden" name="iocValue" value="@ioc.Value"/><partial name="_IocFilterFields" model="Model"/><select name="role" aria-label="Classification for @ioc.Value" required><option value="">Classify as…</option><option value="suspicious">Suspicious</option><option value="malicious">Malicious</option></select><button class="small-action approve-ioc" type="submit">CLASSIFY</button></form> }
       @if (ioc.OriginalRole is not null) { <form method="post" data-review-action asp-page-handler="ResetClassification"><input type="hidden" name="articleId" value="@ioc.ArticleId"/><input type="hidden" name="iocType" value="@ioc.Type"/><input type="hidden" name="iocValue" value="@ioc.Value"/><partial name="_IocFilterFields" model="Model"/><button class="small-action" type="submit">RESET CLASSIFICATION</button></form> }
       @if (!ioc.Approved && actionable) { <form method="post" data-review-action asp-page-handler="Approve"><input type="hidden" name="articleId" value="@ioc.ArticleId"/><input type="hidden" name="iocType" value="@ioc.Type"/><input type="hidden" name="iocValue" value="@ioc.Value"/><partial name="_IocFilterFields" model="Model"/><button class="small-action approve-ioc" type="submit">APPROVE</button></form> }

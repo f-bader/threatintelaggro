@@ -220,6 +220,12 @@
         </select>
         <small>Applies to the RSS, IOC API, CSV, and notification rules selected below.</small>
       </label>
+      <label>Block external IOC enrichment at or above
+        <select asp-for="TlpIocEnrichmentThresholdInput">
+          @foreach (var level in TlpLevels.ThresholdOptions) { <option value="@level">@(level == TlpLevels.None ? "Off (allow external IOC enrichment)" : $"{level} and above")</option> }
+        </select>
+        <small>Prevents sending matching IOC values to external reputation providers (VirusTotal, AbuseIPDB, GreyNoise, URLhaus, ThreatFox).</small>
+      </label>
     </div>
     <div class="tlp-toggle-grid">
       <label class="tlp-check"><input asp-for="TlpExcludeRssInput" type="checkbox"/><span>Exclude restricted items and their IOCs from private Briefing RSS feeds</span></label>
@@ -403,6 +409,92 @@
 <form method="post" asp-page-handler="AddIocExclusion" class="ioc-exclusion-add"><label for="IocExclusion">Domain, IP address, or IP range<input asp-for="IocExclusion" id="IocExclusion" placeholder="example.com or 203.0.113.0/24" required maxlength="253"/></label><button class="button button-primary" type="submit">ADD EXCLUSION <span>＋</span></button></form>
 @if (Model.IocExclusions.Count > 0) { <div class="ioc-exclusion-list">@foreach (var exclusion in Model.IocExclusions) { <div><code>@exclusion["value"]</code><form method="post" asp-page-handler="RemoveIocExclusion"><input type="hidden" name="id" value="@exclusion["id"]"/><button class="small-action danger-action" type="submit" aria-label="Remove IOC exclusion @exclusion["value"]">REMOVE</button></form></div> }</div> }
 <p class="form-footnote">Domain entries also exclude subdomains. Use CIDR notation for ranges, such as 192.0.2.0/24. Existing article analyses are filtered when viewed; their saved raw analysis is retained.</p></section>
+<section id="misp-warninglists" class="panel warninglist-settings-panel">
+  <div class="panel-head">
+    <div><div class="eyebrow">BENIGN INFRASTRUCTURE LISTS</div><h2>MISP Warninglists <span class="count-chip">@Model.EnabledWarninglistCount / @Model.MispWarninglists.Count</span></h2></div>
+    <span class="api-key-status @(Model.EnabledWarninglistCount > 0 ? "is-active" : "is-missing")">@(Model.EnabledWarninglistCount > 0 ? $"{Model.EnabledWarninglistCount} ACTIVE" : "ALL OFF")</span>
+  </div>
+  <p class="form-footnote">Toggle curated official <code>MISP/misp-warninglists</code> feeds. <strong>Warn only</strong> keeps indicators visible with a warninglist badge (and can optionally suppress them from API/CSV exports). <strong>Exclude</strong> filters them like custom exclusion rules. Enabled lists refresh daily.</p>
+  <form method="post" asp-page-handler="SaveMispWarninglists" asp-fragment="misp-warninglists" class="warninglist-form">
+    <div class="warninglist-grid">
+      @foreach (var wl in Model.MispWarninglists)
+      {
+        var isWarn = wl.Mode == MispWarninglistModes.Warn;
+        <div class="warninglist-card" data-warninglist-id="@wl.ListId">
+          <input type="hidden" name="listId" value="@wl.ListId" />
+          <div class="warninglist-card-head">
+            <div class="warninglist-card-title">
+              <span class="follow-kind">@wl.Category.ToUpperInvariant()</span>
+              <strong>@wl.Name</strong>
+              <code>@wl.ListId</code>
+            </div>
+            <span class="api-key-status @(wl.Mode == MispWarninglistModes.Off ? "is-missing" : "is-active")">@(wl.Mode == MispWarninglistModes.Exclude ? "EXCLUDE" : wl.Mode == MispWarninglistModes.Warn ? "WARN" : "OFF")</span>
+          </div>
+          <p class="warninglist-card-desc">@wl.Description</p>
+          <div class="warninglist-card-controls">
+            <label>Mode
+              <select name="mode" aria-label="Mode for @wl.Name">
+                <option value="off" selected="@(wl.Mode == MispWarninglistModes.Off)">Off</option>
+                <option value="warn" selected="@(wl.Mode == MispWarninglistModes.Warn)">Warn only</option>
+                <option value="exclude" selected="@(wl.Mode == MispWarninglistModes.Exclude)">Exclude</option>
+              </select>
+            </label>
+            <label class="warninglist-export-check">
+              <input type="checkbox" name="excludeExportIds" value="@wl.ListId" checked="@wl.ExcludeFromExports" />
+              <span>Exclude from API &amp; CSV when set to Warn only</span>
+            </label>
+          </div>
+          <div class="warninglist-card-meta">
+            <span>@(wl.EntryCount > 0 ? $"{wl.EntryCount:N0} entries" : "Not downloaded yet")</span>
+            @if (!string.IsNullOrWhiteSpace(wl.Version)) { <span>@($"v{wl.Version}")</span> }
+            @if (DateTimeOffset.TryParse(wl.RefreshedUtc, out var wlRefreshed)) { <span>Refreshed @wlRefreshed.ToLocalTime().ToString("dd MMM yyyy · HH:mm")</span> }
+            @if (!string.IsNullOrWhiteSpace(wl.LastError)) { <span class="ioc-enrich-error" title="@wl.LastError">Error: @wl.LastError</span> }
+          </div>
+        </div>
+      }
+    </div>
+    <div class="warninglist-actions">
+      <button class="button button-primary" type="submit">SAVE WARNINGLISTS</button>
+      <button class="button button-secondary" type="submit" asp-page-handler="RefreshMispWarninglists">REFRESH ENABLED LISTS</button>
+    </div>
+  </form>
+</section>
+<section id="ioc-enrichment-settings" class="panel ioc-enrichment-settings-panel">
+  <div class="panel-head">
+    <div><div class="eyebrow">EXTERNAL REPUTATION &amp; SIGHTINGS</div><h2>External IOC enrichment</h2></div>
+    <span class="api-key-status @(Model.ConfiguredIocEnrichmentProviderCount > 0 ? "is-active" : "is-missing")">@(Model.ConfiguredIocEnrichmentProviderCount > 0 ? $"{Model.ConfiguredIocEnrichmentProviderCount} CONFIGURED" : "NO KEYS CONFIGURED")</span>
+  </div>
+  <p class="form-footnote">API and Auth keys come from deployment configuration or environment variables only (<code>IocEnrichment:&lt;Provider&gt;:ApiKey</code> or <code>AuthKey</code>). Enrichment verdicts are cached in SQLite and shown as supplemental context without overwriting source-reported roles or analyst classifications.</p>
+  <form method="post" asp-page-handler="SaveIocEnrichment" asp-fragment="ioc-enrichment-settings" class="ioc-enrichment-settings-form">
+    <div class="ioc-provider-grid">
+      @foreach (var provider in Model.IocEnrichmentProviders)
+      {
+        <div class="ioc-provider-card" data-provider-id="@provider.Id">
+          <div class="ioc-provider-head">
+            <strong>@provider.DisplayName</strong>
+            <span class="api-key-status @(provider.Configured ? "is-active" : "is-missing")">@(provider.Configured ? "CONFIGURED" : "MISSING KEY")</span>
+          </div>
+          <small class="ioc-provider-meta">Supports: @provider.SupportedKindsLabel</small>
+          <small class="ioc-provider-meta">Rate limit: @provider.RequestsPerMinute/min · Today: @provider.RequestsToday / @provider.DailyQuota</small>
+          @if (provider.Configured)
+          {
+            <input type="hidden" name="submittedProviders" value="@provider.Id" />
+            <label class="tlp-check"><input type="checkbox" name="enabledProviders" value="@provider.Id" checked="@provider.Enabled" /><span>Enable @provider.DisplayName lookups</span></label>
+          }
+          else
+          {
+            <small class="ioc-provider-meta">Configure key via environment variables to enable.</small>
+          }
+        </div>
+      }
+    </div>
+    <label class="tlp-check ioc-auto-enrich-check">
+      <input asp-for="AutoEnrichIocsEnabledInput" type="checkbox" />
+      <span><strong>Auto-enrich suspicious and context-only indicators in the background</strong> (rate-limited; skips TLP-restricted items)</span>
+    </label>
+    <button class="button button-primary" type="submit">SAVE ENRICHMENT SETTINGS</button>
+  </form>
+</section>
 <section class="panel ioc-expiry-panel"><div class="panel-head"><div><div class="eyebrow">IOC LIFETIME</div><h2>Automatic expiry</h2></div><span class="quiet-label">EXPIRED INDICATORS ARE HIDDEN FROM RESULTS AND API</span></div>
 <form method="post" asp-page-handler="SaveIocExpiry" class="ioc-expiry-form">
 <label>IP addresses / ranges<input asp-for="IpExpiryDays" type="number" min="0" max="3650" required/></label>
